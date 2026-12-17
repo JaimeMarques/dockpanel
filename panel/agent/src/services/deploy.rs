@@ -853,7 +853,8 @@ pub async fn atomic_deploy(
     let use_site_root_env = shared_dirs.iter().any(|s| s.trim() == ".env")
         && (crate::services::app_process::owned_service_name(domain).is_some()
             || Path::new(&format!("{site_dir}/.env")).is_file());
-    let effective_shared: Vec<&str> = if use_site_root_env {
+    let requested_shared_count = shared_dirs.len();
+    let shared_dirs_owned: Vec<&str> = if use_site_root_env {
         shared_dirs
             .iter()
             .copied()
@@ -862,9 +863,10 @@ pub async fn atomic_deploy(
     } else {
         shared_dirs.to_vec()
     };
+    let shared_dirs = shared_dirs_owned.as_slice();
     let linked = PinnedDir::open(Path::new(&staging))
         .map_err(|e| format!("Cannot open the new release: {e}"))
-        .and_then(|release| link_shared(&release, &shared_root, &shared_dir, &effective_shared))
+        .and_then(|release| link_shared(&release, &shared_root, &shared_dir, shared_dirs))
         .and_then(|()| {
             releases
                 .entry(&release_id)
@@ -881,10 +883,10 @@ pub async fn atomic_deploy(
     if use_site_root_env {
         link_site_root_env(domain, &site_dir, &release)?;
     }
-    output_buf.push_str(&format!("==> Linked {} shared paths\n", shared_dirs.len()));
+    output_buf.push_str(&format!("==> Linked {} shared paths\n", requested_shared_count));
 
     // Copy shared items from previous release if this is the first deploy
-    copy_from_previous(&site, &releases, &shared_root, &effective_shared).await?;
+    copy_from_previous(&site, &releases, &shared_root, shared_dirs).await?;
 
     // Run deploy script inside the release directory
     if let Some(script) = deploy_script {
