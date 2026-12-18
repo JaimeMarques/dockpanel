@@ -1340,7 +1340,7 @@ pub fn render_site_config(
 }
 
 /// [`render_site_config`] with the extra `server_name`s given, not read from disk.
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn render_site_config_with(
     templates: &Tera,
     domain: &str,
