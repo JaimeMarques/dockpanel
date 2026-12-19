@@ -67,7 +67,7 @@ panel/
 ├── cli/         # Rust — CLI tool (clap-based)
 │   └── src/commands/   # Subcommand handlers (11 files)
 └── frontend/    # React 19 + TypeScript + Tailwind 4
-    └── src/pages/      # Lazy-loaded page components (53 files)
+    └── src/pages/      # Lazy-loaded page components (54 files)
 ```
 
 **Agent** handles host-level operations: Docker, Nginx config, SSL certificates, file system, terminal (PTY), backups. Runs as root. Communicates via Unix socket (local) or HTTPS (remote servers).

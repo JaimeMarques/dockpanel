@@ -806,6 +806,8 @@ mod tests {
             exp: 0,
             jti: None,
             key_id: None,
+            impersonated_by: None,
+            impersonator_email: None,
         };
         let owner_claims = Claims {
             sub: owner,
@@ -815,6 +817,8 @@ mod tests {
             exp: 0,
             jti: None,
             key_id: None,
+            impersonated_by: None,
+            impersonator_email: None,
         };
         let stranger_claims = Claims {
             sub: other,
@@ -824,6 +828,8 @@ mod tests {
             exp: 0,
             jti: None,
             key_id: None,
+            impersonated_by: None,
+            impersonator_email: None,
         };
         assert!(can_access_account_backup(&admin_claims, owner));
         assert!(can_access_account_backup(&owner_claims, owner));

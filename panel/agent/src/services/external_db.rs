@@ -675,14 +675,6 @@ pub async fn invalidate_native_client_cache() {
     guard.mariadb = None;
 }
 
-/// Host system CA bundle paths used when running a native MySQL client with
-/// `tls_mode = "verify-full"` (mirrors `MYSQL_IMAGE_CA_BUNDLE` in the image).
-const HOST_CA_BUNDLES: &[&str] = &[
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-];
-
 pub(crate) fn host_ca_bundle() -> Option<&'static str> {
     HOST_CA_BUNDLES
         .iter()
