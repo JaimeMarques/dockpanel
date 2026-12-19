@@ -19,8 +19,11 @@ use crate::AppState;
 #[derive(serde::Deserialize)]
 pub struct CreateUserRequest {
     pub email: String,
-    pub password: String,
+    /// Required unless `send_invite` is set.
+    pub password: Option<String>,
     pub role: Option<String>,
+    /// Issue a one-time 24h set-password link instead of an initial password.
+    pub send_invite: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -108,10 +111,13 @@ pub async fn create(
     if body.email.is_empty() || body.email.len() > 254 || !body.email.contains('@') {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid email"));
     }
-    if body.password.len() < 8 {
+
+    let send_invite = body.send_invite.unwrap_or(false);
+    let password_input = body.password.as_deref().unwrap_or("");
+    if (!send_invite || !password_input.is_empty()) && password_input.len() < 8 {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "Password must be at least 8 characters",
+            "Password must be at least 8 characters (or enable send_invite)",
         ));
     }
 
@@ -132,11 +138,29 @@ pub async fn create(
         return Err(err(StatusCode::CONFLICT, "Email already registered"));
     }
 
+    // An invited account gets an unguessable random password so it cannot sign in
+    // until the invite link is redeemed (and is not mistaken for an empty-hash
+    // OAuth account).
+    let effective_password = if password_input.is_empty() {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    } else {
+        password_input.to_string()
+    };
+
     let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(effective_password.as_bytes(), &salt)
         .map_err(|e| internal_error("create users", e))?
         .to_string();
+
+    // Only the SHA-256 hash of the invite token is stored; the plaintext token
+    // exists only in the emailed / returned link.
+    let (invite_token, invite_hash, invite_expires) = if send_invite {
+        let (tok, h) = crate::routes::auth::generate_token();
+        (Some(tok), Some(h), Some(chrono::Utc::now() + chrono::Duration::hours(24)))
+    } else {
+        (None, None, None)
+    };
 
     // `email_verified` is TRUE because this is an ADMIN-CREATED account, not a
     // self-registration: the administrator types the address and the password, and
@@ -155,12 +179,14 @@ pub async fn create(
     // would mean issuing a token and sending mail from an admin action, which
     // reintroduces the dependency on SMTP that caused the lockout.
     let user: User = sqlx::query_as(
-        "INSERT INTO users (email, password_hash, role, email_verified) \
-         VALUES ($1, $2, $3, TRUE) RETURNING *",
+        "INSERT INTO users (email, password_hash, role, email_verified, invite_token, invite_expires) \
+         VALUES ($1, $2, $3, TRUE, $4, $5) RETURNING *",
     )
     .bind(&body.email)
     .bind(&hash)
     .bind(role)
+    .bind(&invite_hash)
+    .bind(invite_expires)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create users", e))?;
@@ -179,8 +205,17 @@ pub async fn create(
     ).await;
 
     // GAP 42: Send welcome email (best-effort, skip silently if SMTP not configured)
-    {
-        let panel_url = &state.config.base_url;
+    let panel_url = &state.config.base_url;
+    let mut invite_url: Option<String> = None;
+    let mut email_sent = false;
+
+    if let Some(ref tok) = invite_token {
+        invite_url = Some(format!("{panel_url}/reset-password?token={tok}&invite=1"));
+        match crate::services::email::send_invite_email(&state.db, &user.email, tok, panel_url).await {
+            Ok(()) => email_sent = true,
+            Err(e) => tracing::debug!("Invite email not sent to {}: {e}", user.email),
+        }
+    } else {
         let welcome_html = format!(
             r#"<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
                 <h2 style="color: #4f46e5;">Welcome to DockPanel</h2>
@@ -196,6 +231,8 @@ pub async fn create(
             &state.db, &user.email, "Welcome to DockPanel", &welcome_html
         ).await {
             tracing::debug!("Welcome email not sent to {}: {e}", user.email);
+        } else {
+            email_sent = true;
         }
     }
 
@@ -205,6 +242,8 @@ pub async fn create(
             "id": user.id,
             "email": user.email,
             "role": user.role,
+            "invite_url": invite_url,
+            "email_sent": email_sent,
         })),
     ))
 }
@@ -712,6 +751,76 @@ pub async fn remove(
         "ok": true,
         "email": user.email,
         "reassigned_servers": reassigned,
+    })))
+}
+
+/// POST /api/users/{id}/send-invite — Issue a one-time 24h set-password invite link
+/// and email it (best-effort) to the user (admin only).
+pub async fn send_invite(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("send invite", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    if is_other_admin(&target.role, id, claims.sub) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Cannot send an invite link for another administrator",
+        ));
+    }
+    if target.role == "suspended" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Cannot send an invite link to a suspended account",
+        ));
+    }
+
+    let (token, token_hash) = crate::routes::auth::generate_token();
+    let expires = chrono::Utc::now() + chrono::Duration::hours(24);
+
+    sqlx::query(
+        "UPDATE users SET invite_token = $1, invite_expires = $2, updated_at = NOW() WHERE id = $3",
+    )
+    .bind(&token_hash)
+    .bind(expires)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("send invite", e))?;
+
+    let base_url = &state.config.base_url;
+    let invite_url = format!("{base_url}/reset-password?token={token}&invite=1");
+    let email_sent = crate::services::email::send_invite_email(&state.db, &target.email, &token, base_url)
+        .await
+        .is_ok();
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.send_invite",
+        Some("user"), Some(&target.email), None, ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.send_invite", Some(&claims.email), ip.as_deref(),
+        Some("user"), Some(&target.email), None, None, "info",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "email": target.email,
+        "invite_url": invite_url,
+        "email_sent": email_sent,
+        "expires_at": expires,
     })))
 }
 

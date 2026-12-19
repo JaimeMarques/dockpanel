@@ -1114,6 +1114,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/users/{id}/toggle-suspend", post(users::toggle_suspend))
         .route("/api/users/{id}/reset-password", post(users::reset_password))
         .route("/api/users/{id}/reset-2fa", post(users::reset_2fa))
+        .route("/api/users/{id}/send-invite", post(users::send_invite))
         // Sites
         .route("/api/sites", get(sites::list).post(sites::create))
         // Read-only, admin-only, and the ONLY site read that looks past

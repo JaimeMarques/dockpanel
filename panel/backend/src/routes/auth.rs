@@ -32,7 +32,7 @@ use crate::services::{activity, email, notifications, security_hardening};
 use crate::AppState;
 
 /// Generate a secure random token and its SHA-256 hash.
-fn generate_token() -> (String, String) {
+pub fn generate_token() -> (String, String) {
     let token = uuid::Uuid::new_v4().to_string().replace('-', "");
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -1033,7 +1033,8 @@ pub async fn reset_password(
     let now = chrono::Utc::now();
 
     let user: Option<User> = sqlx::query_as(
-        "SELECT * FROM users WHERE reset_token = $1 AND reset_expires > $2",
+        "SELECT * FROM users WHERE (reset_token = $1 AND reset_expires > $2) \
+         OR (invite_token = $1 AND invite_expires > $2)",
     )
     .bind(&token_hash)
     .bind(now)
@@ -1059,6 +1060,7 @@ pub async fn reset_password(
 
     sqlx::query(
         "UPDATE users SET password_hash = $1, reset_token = NULL, reset_expires = NULL, \
+         invite_token = NULL, invite_expires = NULL, \
          email_verified = TRUE, updated_at = NOW() WHERE id = $2",
     )
     .bind(&hash)

@@ -23,6 +23,8 @@ export default function Users() {
   const [showCreate, setShowCreate] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [sendInvite, setSendInvite] = useState(false);
+  const [inviteModal, setInviteModal] = useState<{ email: string; url: string; emailSent: boolean } | null>(null);
   const [role, setRole] = useState("user");
   const [creating, setCreating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -56,11 +58,20 @@ export default function Users() {
     setCreating(true);
     setMessage({ text: "", type: "" });
     try {
-      await api.post("/users", { email, password, role });
+      const res = await api.post<{ email: string; invite_url?: string | null; email_sent?: boolean }>("/users", {
+        email,
+        password: sendInvite ? undefined : password,
+        send_invite: sendInvite,
+        role,
+      });
       setShowCreate(false);
       setEmail("");
       setPassword("");
+      setSendInvite(false);
       setRole("user");
+      if (res.invite_url) {
+        setInviteModal({ email: res.email, url: res.invite_url, emailSent: !!res.email_sent });
+      }
       setMessage({ text: "User created successfully", type: "success" });
       loadUsers();
     } catch (e) {
@@ -70,6 +81,19 @@ export default function Users() {
       });
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleSendInvite = async (user: User) => {
+    setMessage({ text: "", type: "" });
+    try {
+      const res = await api.post<{ email: string; invite_url: string; email_sent: boolean }>(`/users/${user.id}/send-invite`);
+      setInviteModal({ email: res.email, url: res.invite_url, emailSent: res.email_sent });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to generate invite",
+        type: "error",
+      });
     }
   };
 
@@ -293,6 +317,13 @@ export default function Users() {
                         {!isSelf(user.id) && (
                           <>
                             <button
+                              onClick={() => handleSendInvite(user)}
+                              className="px-2 py-1 text-xs text-dark-300 hover:text-dark-50 bg-dark-700 rounded hover:bg-dark-600 transition-colors"
+                              title="Generate one-time set-password invite link"
+                            >
+                              Invite
+                            </button>
+                            <button
                               onClick={() => handleToggleSuspend(user)}
                               disabled={suspendingId === user.id}
                               className={`px-2 py-1 text-xs rounded transition-colors disabled:opacity-50 flex items-center gap-1 ${
@@ -359,6 +390,15 @@ export default function Users() {
                     )}
                     {!isSelf(user.id) && (
                       <button
+                        onClick={() => handleSendInvite(user)}
+                        className="p-1.5 text-dark-300 hover:text-dark-50"
+                        title="Generate one-time set-password invite link"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75" /></svg>
+                      </button>
+                    )}
+                    {!isSelf(user.id) && (
+                      <button
                         onClick={() => { setResetPwTarget(user.id); setResetPwValue(""); }}
                         className="p-1.5 text-dark-300 hover:text-dark-50"
                         title="Reset password"
@@ -406,6 +446,7 @@ export default function Users() {
               setShowCreate(false);
               setEmail("");
               setPassword("");
+              setSendInvite(false);
             }
           }}
         >
@@ -429,19 +470,25 @@ export default function Users() {
                 />
                 <p className="text-xs text-dark-400 mt-1">User's email address for login</p>
               </div>
-              <div>
-                <label htmlFor="create-user-password" className="block text-sm font-medium text-dark-100 mb-1">
-                  Password
-                </label>
-                <input
-                  id="create-user-password"
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500"
-                  placeholder="Minimum 8 characters"
-                />
-              </div>
+              <label className="flex items-center gap-2 text-sm text-dark-200 cursor-pointer">
+                <input type="checkbox" checked={sendInvite} onChange={(e) => setSendInvite(e.target.checked)} />
+                Send one-time invite link (user sets their own password)
+              </label>
+              {!sendInvite && (
+                <div>
+                  <label htmlFor="create-user-password" className="block text-sm font-medium text-dark-100 mb-1">
+                    Password
+                  </label>
+                  <input
+                    id="create-user-password"
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500"
+                    placeholder="Minimum 8 characters"
+                  />
+                </div>
+              )}
               <div>
                 <label htmlFor="create-user-role" className="block text-sm font-medium text-dark-100 mb-1">
                   Role
@@ -465,6 +512,7 @@ export default function Users() {
                   setShowCreate(false);
                   setEmail("");
                   setPassword("");
+                  setSendInvite(false);
                 }}
                 className="px-4 py-2 text-sm text-dark-300 border border-dark-600 rounded-lg hover:text-dark-100 hover:border-dark-400 transition-colors"
               >
@@ -472,11 +520,51 @@ export default function Users() {
               </button>
               <button
                 onClick={handleCreate}
-                disabled={creating || !email || password.length < 8}
+                disabled={creating || !email || (!sendInvite && password.length < 8)}
                 className="flex items-center gap-2 px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
               >
                 {creating && <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />}
                 {creating ? "Creating..." : "Create User"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Invite link dialog */}
+      {inviteModal && (
+        <div
+          className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay"
+          role="dialog"
+          aria-labelledby="invite-link-title"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setInviteModal(null);
+          }}
+        >
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-[500px] dp-modal">
+            <h3 id="invite-link-title" className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-4">
+              One-Time Invite Link
+            </h3>
+            <p className="text-sm text-dark-200 mb-3">
+              {inviteModal.emailSent
+                ? `Invite email sent to ${inviteModal.email}. You can also copy the 24-hour link below:`
+                : `Email could not be sent — share this 24-hour set-password link with ${inviteModal.email}:`}
+            </p>
+            <div className="flex gap-2">
+              <input type="text" readOnly value={inviteModal.url} className="flex-1 px-3 py-2 bg-dark-900 border border-dark-600 rounded text-xs font-mono text-dark-100" />
+              <button
+                onClick={() => { navigator.clipboard.writeText(inviteModal.url); setMessage({ text: "Invite link copied", type: "success" }); }}
+                className="px-3 py-2 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600"
+              >
+                Copy
+              </button>
+            </div>
+            <div className="flex justify-end mt-5">
+              <button
+                onClick={() => setInviteModal(null)}
+                className="px-4 py-2 text-sm text-dark-300 border border-dark-600 rounded-lg hover:text-dark-100 hover:border-dark-400 transition-colors"
+              >
+                Done
               </button>
             </div>
           </div>

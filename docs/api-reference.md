@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 853 REST endpoints (551 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -649,6 +649,7 @@ Create a webhook integration.
 | POST | `/api/users/{id}/reset-password` | Set a new password for a user |
 | POST | `/api/users/{id}/toggle-suspend` | Suspend or restore a user |
 | POST | `/api/users/{id}/reset-2fa` | Clear a user's 2FA enrolment |
+| POST | `/api/users/{id}/send-invite` | Issue a one-time 24h set-password invite link and email it |
 
 ### Teams (7)
 
