@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 856 REST endpoints (552 backend + 304 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -116,6 +116,15 @@ Delete site and all associated resources (database containers, nginx config, SSL
 | DELETE | `/api/sites/{id}/files?path=file.txt` | Delete file |
 | POST | `/api/sites/{id}/files/upload` | Upload a file — JSON body, `content` base64-encoded, 1.5 MB limit |
 | GET | `/api/sites/{id}/files/download?path=file.txt` | Download file |
+
+### Resource usage
+
+Per-account usage for every role: non-admins always see their own account, admins can inspect another user with `user_id`.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/usage/account?user_id=` | Disk breakdown (files vs databases vs mail), bandwidth totals and live per-site/worker CPU & RAM for the account's sites on the selected server |
+| GET | `/api/sites/{id}/resource-history?hours=24` | Per-site/worker systemd CPU & RAM history sampled by the metrics collector (`hours` 1–168) |
 
 ### Backups
 

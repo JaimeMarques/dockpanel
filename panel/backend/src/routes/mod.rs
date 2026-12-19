@@ -56,6 +56,7 @@ pub mod prometheus;
 pub mod webhook_gateway;
 pub mod telemetry;
 pub mod update;
+pub mod usage;
 pub mod whmcs;
 pub mod wordpress;
 pub mod ws_metrics;
@@ -1138,6 +1139,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/sftp/enable", post(sites::enable_sftp))
         .route("/api/sites/{id}/sftp/disable", post(sites::disable_sftp))
         .route("/api/sites/{id}/sftp/reset-password", post(sites::reset_sftp_password))
+        .route("/api/sites/{id}/resource-history", get(usage::site_resource_history))
         .route("/api/sites/{id}/waf", get(sites::waf_status).put(sites::toggle_waf))
         .route("/api/sites/{id}/waf/logs", get(sites::waf_logs))
         .route("/api/sites/{id}/optimize-images", post(sites::optimize_images))
@@ -1168,6 +1170,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/files/upload", post(files::upload_file))
         .route("/api/sites/{id}/files/create", post(files::create_entry))
         .route("/api/sites/{id}/files/rename", post(files::rename_entry))
+        .route("/api/usage/account", get(usage::account_usage))
         // Backups
         .route("/api/sites/{id}/backups", get(backups::list).post(backups::create))
         .route("/api/sites/{id}/backups/{backup_id}/restore", post(backups::restore))
