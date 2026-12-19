@@ -21,6 +21,7 @@ pub struct CreateUserRequest {
     pub email: String,
     pub password: String,
     pub role: Option<String>,
+    pub package_id: Option<Uuid>,
 }
 
 #[derive(serde::Deserialize)]
@@ -37,14 +38,25 @@ pub struct UserResponse {
     pub reseller_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub site_count: i64,
+    pub database_count: i64,
+    pub mailbox_count: i64,
     /// Carried so the user table can offer "Reset 2FA" on the rows that have an
     /// enrolment and stay quiet on the rows that do not. Without it the control
     /// would be a button that refuses on most of the list — the shape this panel
     /// keeps having to remove.
     pub totp_enabled: bool,
+    pub package_id: Option<Uuid>,
+    pub package_name: Option<String>,
+    pub quota_max_sites: Option<i32>,
+    pub quota_max_databases: Option<i32>,
+    pub quota_max_mailboxes: Option<i32>,
+    pub quota_max_disk_mb: Option<i64>,
+    pub quota_default_cpu_percent: Option<i32>,
+    pub quota_default_memory_mb: Option<i32>,
 }
 
-/// GET /api/users — List all users (admin only).
+/// GET /api/users — List all users (admin only), including hosting package and
+/// quota assignments.
 pub async fn list(
     State(state): State<AppState>,
     AdminUser(_claims): AdminUser,
@@ -53,8 +65,20 @@ pub async fn list(
     let users: Vec<UserResponse> = sqlx::query_as(
         "SELECT u.id, u.email, u.role, u.reseller_id, u.created_at, \
          COALESCE((SELECT COUNT(*) FROM sites WHERE user_id = u.id), 0) as site_count, \
-         u.totp_enabled \
-         FROM users u ORDER BY u.created_at ASC",
+         COALESCE((SELECT COUNT(*) FROM databases d \
+                   LEFT JOIN sites s ON d.site_id = s.id \
+                   LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+                   WHERE COALESCE(s.user_id, st.user_id) = u.id), 0) as database_count, \
+         COALESCE((SELECT COUNT(*) FROM mail_accounts ma \
+                   JOIN mail_domains md ON md.id = ma.domain_id \
+                   WHERE md.domain IN (SELECT domain FROM sites WHERE user_id = u.id)), 0) as mailbox_count, \
+         u.totp_enabled, \
+         u.package_id, hp.name AS package_name, \
+         u.quota_max_sites, u.quota_max_databases, u.quota_max_mailboxes, \
+         u.quota_max_disk_mb, u.quota_default_cpu_percent, u.quota_default_memory_mb \
+         FROM users u \
+         LEFT JOIN hosting_packages hp ON hp.id = u.package_id \
+         ORDER BY u.created_at ASC",
     )
     .fetch_all(&state.db)
     .await
@@ -132,6 +156,18 @@ pub async fn create(
         return Err(err(StatusCode::CONFLICT, "Email already registered"));
     }
 
+    // If package_id is supplied, verify it exists.
+    if let Some(pkg_id) = body.package_id {
+        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM hosting_packages WHERE id = $1")
+            .bind(pkg_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("create users package", e))?;
+        if exists.is_none() {
+            return Err(err(StatusCode::BAD_REQUEST, "Hosting package not found"));
+        }
+    }
+
     let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
         .hash_password(body.password.as_bytes(), &salt)
@@ -155,12 +191,13 @@ pub async fn create(
     // would mean issuing a token and sending mail from an admin action, which
     // reintroduces the dependency on SMTP that caused the lockout.
     let user: User = sqlx::query_as(
-        "INSERT INTO users (email, password_hash, role, email_verified) \
-         VALUES ($1, $2, $3, TRUE) RETURNING *",
+        "INSERT INTO users (email, password_hash, role, email_verified, package_id) \
+         VALUES ($1, $2, $3, TRUE, $4) RETURNING *",
     )
     .bind(&body.email)
     .bind(&hash)
     .bind(role)
+    .bind(body.package_id)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create users", e))?;
@@ -715,9 +752,369 @@ pub async fn remove(
     })))
 }
 
+// ─── Hosting Packages & Per-User Quotas ─────────────────────────────────────
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct HostingPackage {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub max_sites: Option<i32>,
+    pub max_databases: Option<i32>,
+    pub max_mailboxes: Option<i32>,
+    pub max_disk_mb: Option<i64>,
+    pub default_cpu_percent: Option<i32>,
+    pub default_memory_mb: Option<i32>,
+    pub user_count: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PackageRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub max_sites: Option<i32>,
+    pub max_databases: Option<i32>,
+    pub max_mailboxes: Option<i32>,
+    pub max_disk_mb: Option<i64>,
+    pub default_cpu_percent: Option<i32>,
+    pub default_memory_mb: Option<i32>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateUserQuotasRequest {
+    pub package_id: Option<Uuid>,
+    pub quota_max_sites: Option<i32>,
+    pub quota_max_databases: Option<i32>,
+    pub quota_max_mailboxes: Option<i32>,
+    pub quota_max_disk_mb: Option<i64>,
+    pub quota_default_cpu_percent: Option<i32>,
+    pub quota_default_memory_mb: Option<i32>,
+}
+
+fn validate_non_negative_quota(name: &str, val: Option<i64>) -> Result<(), ApiError> {
+    if let Some(v) = val {
+        if v < 0 {
+            return Err(err(StatusCode::BAD_REQUEST, &format!("{name} cannot be negative")));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an effective quota: explicit user override takes precedence over package default.
+pub fn resolve_effective_quota<T: Copy>(user_override: Option<T>, package_default: Option<T>) -> Option<T> {
+    user_override.or(package_default)
+}
+
+/// GET /api/packages — List all hosting packages (admin only).
+pub async fn list_packages(
+    State(state): State<AppState>,
+    AdminUser(_claims): AdminUser,
+) -> Result<Json<Vec<HostingPackage>>, ApiError> {
+    let pkgs: Vec<HostingPackage> = sqlx::query_as(
+        "SELECT hp.id, hp.name, hp.description, hp.max_sites, hp.max_databases, \
+         hp.max_mailboxes, hp.max_disk_mb, hp.default_cpu_percent, hp.default_memory_mb, \
+         COALESCE((SELECT COUNT(*) FROM users WHERE package_id = hp.id), 0) AS user_count, \
+         hp.created_at, hp.updated_at \
+         FROM hosting_packages hp ORDER BY hp.name ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list packages", e))?;
+    Ok(Json(pkgs))
+}
+
+/// POST /api/packages — Create a hosting package (admin only).
+pub async fn create_package(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Json(body): Json<PackageRequest>,
+) -> Result<(StatusCode, Json<HostingPackage>), ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err(err(StatusCode::BAD_REQUEST, "Package name must be 1-100 characters"));
+    }
+    validate_non_negative_quota("max_sites", body.max_sites.map(i64::from))?;
+    validate_non_negative_quota("max_databases", body.max_databases.map(i64::from))?;
+    validate_non_negative_quota("max_mailboxes", body.max_mailboxes.map(i64::from))?;
+    validate_non_negative_quota("max_disk_mb", body.max_disk_mb)?;
+    validate_non_negative_quota("default_cpu_percent", body.default_cpu_percent.map(i64::from))?;
+    validate_non_negative_quota("default_memory_mb", body.default_memory_mb.map(i64::from))?;
+
+    let pkg: HostingPackage = sqlx::query_as(
+        "INSERT INTO hosting_packages (name, description, max_sites, max_databases, max_mailboxes, max_disk_mb, default_cpu_percent, default_memory_mb) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         RETURNING id, name, description, max_sites, max_databases, max_mailboxes, max_disk_mb, default_cpu_percent, default_memory_mb, 0::bigint AS user_count, created_at, updated_at",
+    )
+    .bind(name)
+    .bind(body.description.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(body.max_sites)
+    .bind(body.max_databases)
+    .bind(body.max_mailboxes)
+    .bind(body.max_disk_mb)
+    .bind(body.default_cpu_percent)
+    .bind(body.default_memory_mb)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("duplicate") || e.to_string().contains("unique") {
+            err(StatusCode::CONFLICT, "A package with that name already exists")
+        } else {
+            internal_error("create package", e)
+        }
+    })?;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "package.create",
+        Some("package"), Some(&pkg.name), None, ip.as_deref(), claims.key_id,
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(pkg)))
+}
+
+/// PUT /api/packages/{id} — Update a hosting package (admin only).
+pub async fn update_package(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PackageRequest>,
+) -> Result<Json<HostingPackage>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err(err(StatusCode::BAD_REQUEST, "Package name must be 1-100 characters"));
+    }
+    validate_non_negative_quota("max_sites", body.max_sites.map(i64::from))?;
+    validate_non_negative_quota("max_databases", body.max_databases.map(i64::from))?;
+    validate_non_negative_quota("max_mailboxes", body.max_mailboxes.map(i64::from))?;
+    validate_non_negative_quota("max_disk_mb", body.max_disk_mb)?;
+    validate_non_negative_quota("default_cpu_percent", body.default_cpu_percent.map(i64::from))?;
+    validate_non_negative_quota("default_memory_mb", body.default_memory_mb.map(i64::from))?;
+
+    let pkg: Option<HostingPackage> = sqlx::query_as(
+        "UPDATE hosting_packages \
+         SET name = $1, description = $2, max_sites = $3, max_databases = $4, \
+             max_mailboxes = $5, max_disk_mb = $6, default_cpu_percent = $7, \
+             default_memory_mb = $8, updated_at = NOW() \
+         WHERE id = $9 \
+         RETURNING id, name, description, max_sites, max_databases, max_mailboxes, max_disk_mb, default_cpu_percent, default_memory_mb, \
+                   COALESCE((SELECT COUNT(*) FROM users WHERE package_id = hosting_packages.id), 0) AS user_count, \
+                   created_at, updated_at",
+    )
+    .bind(name)
+    .bind(body.description.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(body.max_sites)
+    .bind(body.max_databases)
+    .bind(body.max_mailboxes)
+    .bind(body.max_disk_mb)
+    .bind(body.default_cpu_percent)
+    .bind(body.default_memory_mb)
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("duplicate") || e.to_string().contains("unique") {
+            err(StatusCode::CONFLICT, "A package with that name already exists")
+        } else {
+            internal_error("update package", e)
+        }
+    })?;
+
+    let pkg = pkg.ok_or_else(|| err(StatusCode::NOT_FOUND, "Package not found"))?;
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "package.update",
+        Some("package"), Some(&pkg.name), None, ip.as_deref(), claims.key_id,
+    )
+    .await;
+    Ok(Json(pkg))
+}
+
+/// DELETE /api/packages/{id} — Delete a hosting package (admin only).
+pub async fn delete_package(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted: Option<(String,)> = sqlx::query_as(
+        "DELETE FROM hosting_packages WHERE id = $1 RETURNING name",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("delete package", e))?;
+
+    let (name,) = deleted.ok_or_else(|| err(StatusCode::NOT_FOUND, "Package not found"))?;
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "package.delete",
+        Some("package"), Some(&name), None, ip.as_deref(), claims.key_id,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "name": name })))
+}
+
+/// PUT /api/users/{id}/quotas — Assign a hosting package and/or per-user quota overrides.
+pub async fn update_quotas(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateUserQuotasRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("update user quotas", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    validate_non_negative_quota("quota_max_sites", body.quota_max_sites.map(i64::from))?;
+    validate_non_negative_quota("quota_max_databases", body.quota_max_databases.map(i64::from))?;
+    validate_non_negative_quota("quota_max_mailboxes", body.quota_max_mailboxes.map(i64::from))?;
+    validate_non_negative_quota("quota_max_disk_mb", body.quota_max_disk_mb)?;
+    validate_non_negative_quota("quota_default_cpu_percent", body.quota_default_cpu_percent.map(i64::from))?;
+    validate_non_negative_quota("quota_default_memory_mb", body.quota_default_memory_mb.map(i64::from))?;
+
+    if let Some(pkg_id) = body.package_id {
+        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM hosting_packages WHERE id = $1")
+            .bind(pkg_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("check package", e))?;
+        if exists.is_none() {
+            return Err(err(StatusCode::BAD_REQUEST, "Hosting package not found"));
+        }
+    }
+
+    sqlx::query(
+        "UPDATE users SET package_id = $1, quota_max_sites = $2, quota_max_databases = $3, \
+         quota_max_mailboxes = $4, quota_max_disk_mb = $5, quota_default_cpu_percent = $6, \
+         quota_default_memory_mb = $7, updated_at = NOW() WHERE id = $8",
+    )
+    .bind(body.package_id)
+    .bind(body.quota_max_sites)
+    .bind(body.quota_max_databases)
+    .bind(body.quota_max_mailboxes)
+    .bind(body.quota_max_disk_mb)
+    .bind(body.quota_default_cpu_percent)
+    .bind(body.quota_default_memory_mb)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("update user quotas", e))?;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.update_quotas",
+        Some("user"), Some(&target.email), None, ip.as_deref(), claims.key_id,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "email": target.email })))
+}
+
+/// Enforce per-user and hosting-package resource quotas for regular accounts.
+/// Admins bypass account quotas; `None` means unlimited.
+pub async fn check_user_quota(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    resource: &str,
+) -> Result<(), ApiError> {
+    let row: Option<(
+        String,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+    )> = sqlx::query_as(
+        "SELECT u.role, u.quota_max_sites, hp.max_sites, \
+         u.quota_max_databases, hp.max_databases, \
+         u.quota_max_mailboxes, hp.max_mailboxes \
+         FROM users u \
+         LEFT JOIN hosting_packages hp ON hp.id = u.package_id \
+         WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("check user quota", e))?;
+
+    let (role, u_sites, p_sites, u_dbs, p_dbs, u_mail, p_mail) = match row {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+    if role == "admin" {
+        return Ok(());
+    }
+
+    let (limit, used) = match resource {
+        "sites" => {
+            let max = resolve_effective_quota(u_sites, p_sites);
+            let Some(max) = max else { return Ok(()); };
+            let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sites WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(db)
+                .await
+                .map_err(|e| internal_error("count user sites", e))?;
+            (max as i64, count)
+        }
+        "databases" => {
+            let max = resolve_effective_quota(u_dbs, p_dbs);
+            let Some(max) = max else { return Ok(()); };
+            let (count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM databases d \
+                 LEFT JOIN sites s ON d.site_id = s.id \
+                 LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+                 WHERE COALESCE(s.user_id, st.user_id) = $1",
+            )
+            .bind(user_id)
+            .fetch_one(db)
+            .await
+            .map_err(|e| internal_error("count user databases", e))?;
+            (max as i64, count)
+        }
+        "mailboxes" => {
+            let max = resolve_effective_quota(u_mail, p_mail);
+            let Some(max) = max else { return Ok(()); };
+            let (count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM mail_accounts ma \
+                 JOIN mail_domains md ON md.id = ma.domain_id \
+                 WHERE md.domain IN (SELECT domain FROM sites WHERE user_id = $1)",
+            )
+            .bind(user_id)
+            .fetch_one(db)
+            .await
+            .map_err(|e| internal_error("count user mailboxes", e))?;
+            (max as i64, count)
+        }
+        _ => return Ok(()),
+    };
+
+    if used >= limit {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            &format!("Account quota exceeded for {resource} ({used}/{limit})"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_resolution_prefers_user_override_over_package() {
+        assert_eq!(resolve_effective_quota(Some(10), Some(5)), Some(10));
+        assert_eq!(resolve_effective_quota(None, Some(5)), Some(5));
+        assert_eq!(resolve_effective_quota::<i32>(None, None), None);
+    }
 
     #[test]
     fn the_role_message_names_every_assignable_role() {

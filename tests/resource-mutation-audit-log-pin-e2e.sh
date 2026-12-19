@@ -126,7 +126,7 @@ for f in $FILES; do
   TOTAL=$((TOTAL + n))
 done
 if [ "$TOTAL" -eq 113 ]; then
-  ok "grand total audit_log() calls across all 33 files is 113 (13 pre-existing + 97 from this session's own extension + 3 from the later SFTP feature's own enable/disable/reset-password credential-lifecycle events, minus 2 for the retired Traefik install/uninstall, plus 2 from external database servers (GH #225): a credential change and a remote drop)"
+  ok "grand total audit_log() calls across all 33 files is 113 (13 pre-existing + 97 from this session's own extension + 3 from the later SFTP feature's own enable/disable/reset-password credential-lifecycle events, minus 2 for the retired Traefik install/uninstall, plus 2 from external database servers (GH #225): a credential change and a remote drop, plus 0 from hosting packages and quotas)"
 else
   bad "grand total audit_log() calls: expected 113, found $TOTAL"
 fi
