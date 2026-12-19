@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 858 REST endpoints (554 backend + 304 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -116,6 +116,18 @@ Delete site and all associated resources (database containers, nginx config, SSL
 | DELETE | `/api/sites/{id}/files?path=file.txt` | Delete file |
 | POST | `/api/sites/{id}/files/upload` | Upload a file — JSON body, `content` base64-encoded, 1.5 MB limit |
 | GET | `/api/sites/{id}/files/download?path=file.txt` | Download file |
+
+### Account SSH keys
+
+Per-account SSH public keys, synced to the account's SFTP-enabled sites. Each key is validated and scoped to its owner.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/account/ssh-keys` | List your SSH keys and the SFTP sites they are synced to |
+| POST | `/api/account/ssh-keys` | Add a key — `{ "label": "laptop", "public_key": "ssh-ed25519 AAAA..." }` |
+| DELETE | `/api/account/ssh-keys/{id}` | Remove a key and re-sync your sites |
+| POST | `/api/sites/{id}/sftp/sync-keys` | Re-sync your keys onto one SFTP site |
+| POST | `/api/sites/{id}/ssh-shell` | `{ "enabled": true }` — opt the site into (or out of) a restricted SSH shell |
 
 ### Backups
 

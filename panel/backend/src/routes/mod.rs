@@ -1,3 +1,4 @@
+pub mod account_ssh_keys;
 pub mod activity;
 pub mod agent_checkin;
 pub mod alerts;
@@ -1138,6 +1139,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/sftp/enable", post(sites::enable_sftp))
         .route("/api/sites/{id}/sftp/disable", post(sites::disable_sftp))
         .route("/api/sites/{id}/sftp/reset-password", post(sites::reset_sftp_password))
+        .route("/api/sites/{id}/sftp/sync-keys", post(account_ssh_keys::sync_site_keys))
+        .route("/api/sites/{id}/ssh-shell", post(account_ssh_keys::toggle_site_ssh_shell))
+        .route("/api/account/ssh-keys", get(account_ssh_keys::list_keys).post(account_ssh_keys::add_key))
+        .route("/api/account/ssh-keys/{id}", delete(account_ssh_keys::delete_key))
         .route("/api/sites/{id}/waf", get(sites::waf_status).put(sites::toggle_waf))
         .route("/api/sites/{id}/waf/logs", get(sites::waf_logs))
         .route("/api/sites/{id}/optimize-images", post(sites::optimize_images))
