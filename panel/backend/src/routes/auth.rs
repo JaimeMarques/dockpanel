@@ -32,7 +32,7 @@ use crate::services::{activity, email, notifications, security_hardening};
 use crate::AppState;
 
 /// Generate a secure random token and its SHA-256 hash.
-fn generate_token() -> (String, String) {
+pub fn generate_token() -> (String, String) {
     let token = uuid::Uuid::new_v4().to_string().replace('-', "");
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -176,16 +176,27 @@ pub async fn login(
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Rate limit: max 5 attempts per 15 minutes
+    let email_lower = body.email.trim().to_lowercase();
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    // 1. Per-(account, IP) persistent lockout check (5 failed attempts / 15 min).
+    //    Scoping by (email, IP) prevents one user's bad password behind Cloudflare
+    //    or shared NAT from locking out other users sharing the same egress IP.
+    check_account_lockout(&state.db, &email_lower, &ip).await?;
+
+    // 2. Secondary IP-wide credential-stuffing guard (25 attempts across any accounts / 15 min).
     {
         let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let entry = attempts.entry(ip.clone()).or_default();
         entry.retain(|t| now.duration_since(*t).as_secs() < 900);
-        if entry.len() >= 5 {
+        if entry.len() >= IP_SPRAY_LIMIT {
             return Err(err(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Too many login attempts. Try again in 15 minutes.",
+                "Too many login attempts from this IP. Try again in 15 minutes.",
             ));
         }
     }
@@ -193,8 +204,8 @@ pub async fn login(
     // GAP 68: IP whitelist check — block login from non-whitelisted IPs
     enforce_panel_ip_allowlist(&state.db, &headers).await?;
 
-    let user_opt: Option<User> = sqlx::query_as("SELECT * FROM users WHERE email = $1")
-        .bind(&body.email)
+    let user_opt: Option<User> = sqlx::query_as("SELECT * FROM users WHERE LOWER(email) = $1")
+        .bind(&email_lower)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| internal_error("login", e))?;
@@ -234,6 +245,14 @@ pub async fn login(
 
             if !verified {
                 record_login_attempt(&state.login_attempts, &ip);
+                let just_locked = record_failed_login_attempt(
+                    &state.db,
+                    &email_lower,
+                    &ip,
+                    Some(u.id),
+                    user_agent.as_deref(),
+                )
+                .await;
                 // Log failed login attempt (never log password)
                 activity::log_activity(
                     &state.db, u.id, &u.email, "auth.login_failed",
@@ -243,6 +262,20 @@ pub async fn login(
                     &state.db, "auth.login_failed", Some(&u.email), Some(&ip),
                     None, None, None, None, "warning", None,
                 ).await;
+                if just_locked {
+                    activity::log_activity(
+                        &state.db, u.id, &u.email, "auth.account_locked",
+                        Some("user"), Some(&u.email),
+                        Some(&format!("Locked for 15 minutes after {LOGIN_LOCKOUT_THRESHOLD} failed logins from {ip}")),
+                        Some(&ip), None,
+                    ).await;
+                    crate::services::security_hardening::audit_log(
+                        &state.db, "auth.account_locked", Some(&u.email), Some(&ip),
+                        Some("user"), Some(&u.email),
+                        Some(&format!("Locked for 15 minutes after {LOGIN_LOCKOUT_THRESHOLD} failed logins")),
+                        None, "warning", None,
+                    ).await;
+                }
                 return Err(err(StatusCode::UNAUTHORIZED, "Invalid credentials"));
             }
             u
@@ -252,18 +285,15 @@ pub async fn login(
             let parsed = PasswordHash::new(dummy_hash).unwrap();
             let _ = Argon2::default().verify_password(body.password.as_bytes(), &parsed);
             record_login_attempt(&state.login_attempts, &ip);
+            let _ = record_failed_login_attempt(
+                &state.db,
+                &email_lower,
+                &ip,
+                None,
+                user_agent.as_deref(),
+            )
+            .await;
             // Log failed login with email only (no user ID available).
-            //
-            // This is the branch that matters for detection and it is the one that
-            // was never recorded. It used to pass the nil uuid, which
-            // `fk_activity_logs_user` rejects, so the insert failed and the warning
-            // was swallowed — for every release this endpoint has existed. The
-            // wrong-password-for-a-real-account branch above names a real user and
-            // therefore landed, so the panel recorded the one failure mode that is
-            // NOT enumeration and dropped the one that is: credential stuffing and
-            // username probing are, by definition, attempts against emails that do
-            // not exist. `GET /api/security/login-audit` could not show them
-            // because there was nothing to show.
             activity::log_activity_system(
                 &state.db, &body.email, "auth.login_failed",
                 None, None, Some("unknown_user"), Some(&ip), None,
@@ -276,7 +306,8 @@ pub async fn login(
         }
     };
 
-    // Success — clear rate limit for this IP
+    // Success — clear per-(account, IP) lockout and IP spray counter
+    clear_account_lockout(&state.db, &email_lower, &ip).await;
     {
         let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
         attempts.remove(&ip);
@@ -347,11 +378,7 @@ pub async fn login(
 
     let (_token, cookie, jti) = issue_session(&state, &user, &headers)?;
 
-    // Record session
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    // Record session and last login metadata
     let _ = sqlx::query(
         "INSERT INTO user_sessions (user_id, jti, ip_address, user_agent) VALUES ($1, $2, $3, $4)"
     )
@@ -361,6 +388,7 @@ pub async fn login(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    record_last_login(&state.db, user.id, &ip).await;
 
     // Feature 1: Geo-IP alert on login from new/suspicious IP
     // Feature 7: Write to immutable audit log
@@ -533,6 +561,110 @@ pub async fn enforce_panel_ip_allowlist(
         }
     }
     Ok(())
+}
+
+pub const LOGIN_LOCKOUT_THRESHOLD: i32 = 5;
+const IP_SPRAY_LIMIT: usize = 25;
+
+/// Format remaining lockout seconds into a clear human-readable message.
+pub fn format_lockout_remaining(remaining_secs: i64) -> String {
+    let secs = remaining_secs.max(1);
+    let mins = (secs + 59) / 60;
+    if mins <= 1 {
+        "less than 1 minute".to_string()
+    } else {
+        format!("{mins} minutes")
+    }
+}
+
+async fn check_account_lockout(
+    db: &sqlx::PgPool,
+    email_lower: &str,
+    ip: &str,
+) -> Result<(), ApiError> {
+    let locked_until: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
+        "SELECT locked_until FROM login_lockouts \
+         WHERE LOWER(email) = $1 AND ip_address = $2 AND locked_until > NOW()",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+
+    if let Some((until,)) = locked_until {
+        let remaining = (until - chrono::Utc::now()).num_seconds();
+        let wait = format_lockout_remaining(remaining);
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("Account temporarily locked due to too many failed login attempts. Try again in {wait}."),
+        ));
+    }
+    Ok(())
+}
+
+/// Record a failed login attempt for `(email, ip)`. Returns `true` if this attempt
+/// crossed the lockout threshold and locked the pair.
+async fn record_failed_login_attempt(
+    db: &sqlx::PgPool,
+    email_lower: &str,
+    ip: &str,
+    user_id: Option<uuid::Uuid>,
+    user_agent: Option<&str>,
+) -> bool {
+    let row: Option<(i32, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "INSERT INTO login_lockouts (email, ip_address, user_id, attempt_count, first_attempt_at, last_attempt_at, locked_until, last_user_agent) \
+         VALUES ($1, $2, $3, 1, NOW(), NOW(), NULL, $4) \
+         ON CONFLICT (email, ip_address) DO UPDATE SET \
+           user_id = COALESCE(EXCLUDED.user_id, login_lockouts.user_id), \
+           attempt_count = CASE \
+             WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN 1 \
+             ELSE login_lockouts.attempt_count + 1 \
+           END, \
+           first_attempt_at = CASE \
+             WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN NOW() \
+             ELSE login_lockouts.first_attempt_at \
+           END, \
+           last_attempt_at = NOW(), \
+           locked_until = CASE \
+             WHEN (CASE WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN 1 ELSE login_lockouts.attempt_count + 1 END) >= $5 \
+               THEN NOW() + INTERVAL '15 minutes' \
+             ELSE NULL \
+           END, \
+           last_user_agent = COALESCE(EXCLUDED.last_user_agent, login_lockouts.last_user_agent) \
+         RETURNING attempt_count, locked_until",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .bind(user_id)
+    .bind(user_agent)
+    .bind(LOGIN_LOCKOUT_THRESHOLD)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+
+    matches!(row, Some((count, Some(_))) if count == LOGIN_LOCKOUT_THRESHOLD)
+}
+
+async fn clear_account_lockout(db: &sqlx::PgPool, email_lower: &str, ip: &str) {
+    let _ = sqlx::query(
+        "DELETE FROM login_lockouts WHERE LOWER(email) = $1 AND ip_address = $2",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .execute(db)
+    .await;
+}
+
+/// Record the user's latest successful login timestamp and client IP.
+pub async fn record_last_login(db: &sqlx::PgPool, user_id: uuid::Uuid, ip: &str) {
+    let _ = sqlx::query(
+        "UPDATE users SET last_login_at = NOW(), last_login_ip = $1 WHERE id = $2",
+    )
+    .bind(ip)
+    .bind(user_id)
+    .execute(db)
+    .await;
 }
 
 /// Public version for use by passkey auth (same logic).
@@ -1033,7 +1165,8 @@ pub async fn reset_password(
     let now = chrono::Utc::now();
 
     let user: Option<User> = sqlx::query_as(
-        "SELECT * FROM users WHERE reset_token = $1 AND reset_expires > $2",
+        "SELECT * FROM users WHERE (reset_token = $1 AND reset_expires > $2) \
+         OR (invite_token = $1 AND invite_expires > $2)",
     )
     .bind(&token_hash)
     .bind(now)
@@ -1059,6 +1192,7 @@ pub async fn reset_password(
 
     sqlx::query(
         "UPDATE users SET password_hash = $1, reset_token = NULL, reset_expires = NULL, \
+         invite_token = NULL, invite_expires = NULL, \
          email_verified = TRUE, updated_at = NOW() WHERE id = $2",
     )
     .bind(&hash)
@@ -1623,6 +1757,7 @@ pub async fn twofa_verify(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    record_last_login(&state.db, user.id, &ip).await;
 
     Ok((
         StatusCode::OK,
