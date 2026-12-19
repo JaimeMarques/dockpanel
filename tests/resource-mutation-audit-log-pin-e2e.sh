@@ -99,7 +99,7 @@ check_count extensions 3
 check_count git_deploys 2
 check_count iac 1
 check_count logs 1
-check_count mail 7
+check_count mail 8
 check_count oauth 3
 check_count passkeys 6
 check_count reseller_dashboard 2
@@ -125,10 +125,10 @@ for f in $FILES; do
   n=$(code "$ROUTES/$f.rs" | grep -c "audit_log(")
   TOTAL=$((TOTAL + n))
 done
-if [ "$TOTAL" -eq 126 ]; then
-  ok "grand total audit_log() calls across all 33 files is 126"
+if [ "$TOTAL" -eq 127 ]; then
+  ok "grand total audit_log() calls across all 33 files is 127"
 else
-  bad "grand total audit_log() calls: expected 126, found $TOTAL"
+  bad "grand total audit_log() calls: expected 127, found $TOTAL"
 fi
 
 # ── 3. Targeted content checks — the highest-value / trickiest sites ───
