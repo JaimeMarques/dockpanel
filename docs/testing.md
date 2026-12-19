@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-thirteen suites, **5510 assertions**:
+survivable. Two-hundred-thirteen suites, **5512 assertions**:
 
 | Suite | Assertions |
 |---|---|
@@ -432,7 +432,7 @@ survivable. Two-hundred-thirteen suites, **5510 assertions**:
 | `webmail-spam-pin-e2e.sh` | 18 |
 | `registration-gates-pin-e2e.sh` | 14 |
 | `settings-controls-pin-e2e.sh` | 19 |
-| `auth-doors-pin-e2e.sh` | 70 |
+| `auth-doors-pin-e2e.sh` | 72 |
 | `nginx-headers-pin-e2e.sh` | 78 |
 | `update-rollback-pin-e2e.sh` | 52 |
 | `agent-error-propagation-pin-e2e.sh` | 20 |
