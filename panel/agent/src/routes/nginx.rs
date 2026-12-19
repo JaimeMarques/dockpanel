@@ -117,6 +117,10 @@ struct PutSiteQuery {
     /// point, so nothing kept on disk under its name belongs to the new one.
     #[serde(default)]
     new_site: bool,
+    /// When true and runtime is no longer node/python, stop and remove any
+    /// previously managed systemd app unit for this domain.
+    #[serde(default)]
+    remove_app_service: bool,
 }
 
 /// PUT /nginx/sites/:domain — Create or update site nginx config.
@@ -155,7 +159,8 @@ async fn put_site(
         }))
     })?;
 
-    // Create app service for node/python/rust runtimes
+    // Create app service for node/python/rust runtimes, or clean up an old one
+    // when switching away from a managed app runtime to another runtime.
     if matches!(config.runtime.as_str(), "node" | "python" | "rust") {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
             let memory_mb = config.app_memory_mb.unwrap_or(512);
@@ -176,6 +181,10 @@ async fn put_site(
                     }),
                 ));
             }
+        }
+    } else if query.remove_app_service {
+        if let Err(e) = services::app_process::remove_app_service(&domain) {
+            tracing::warn!("Failed to remove previous app service for {domain} during runtime switch: {e}");
         }
     }
 
