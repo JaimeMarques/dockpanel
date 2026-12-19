@@ -13,7 +13,7 @@ interface User {
 }
 
 export default function Users() {
-  const { user: authUser } = useAuth();
+  const { user: authUser, impersonateUser } = useAuth();
   // Ahead of the loader effect: a redirect is an effect too, so a guard below it
   // lets the mount spend its requests on a 403 first.
   if (authUser?.role !== "admin") return <Navigate to="/" replace />;
@@ -31,6 +31,7 @@ export default function Users() {
   const [message, setMessage] = useState({ text: "", type: "" });
   const [search, setSearch] = useState("");
   const [suspendingId, setSuspendingId] = useState<string | null>(null);
+  const [impersonatingId, setImpersonatingId] = useState<string | null>(null);
   const [resetPwTarget, setResetPwTarget] = useState<string | null>(null);
   const [resetPwValue, setResetPwValue] = useState("");
   const [resettingPw, setResettingPw] = useState(false);
@@ -98,6 +99,17 @@ export default function Users() {
         text: e instanceof Error ? e.message : "Failed to delete",
         type: "error",
       });
+    }
+  };
+
+  const handleImpersonate = async (user: User) => {
+    setImpersonatingId(user.id);
+    setMessage({ text: "", type: "" });
+    try {
+      await impersonateUser(user.id);
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Failed to impersonate user", type: "error" });
+      setImpersonatingId(null);
     }
   };
 
@@ -290,6 +302,16 @@ export default function Users() {
                       </div>
                     ) : (
                       <div className="flex items-center justify-end gap-1">
+                        {!isSelf(user.id) && user.role !== "admin" && user.role !== "suspended" && (
+                          <button
+                            onClick={() => handleImpersonate(user)}
+                            disabled={impersonatingId === user.id}
+                            className="px-2 py-1 text-xs rounded bg-accent-500/15 text-accent-300 hover:bg-accent-500/25 transition-colors disabled:opacity-50"
+                            title="Sign in as this user (30m audited session)"
+                          >
+                            {impersonatingId === user.id ? "Switching..." : "Login As"}
+                          </button>
+                        )}
                         {!isSelf(user.id) && (
                           <>
                             <button
@@ -344,6 +366,16 @@ export default function Users() {
                   </div>
                   <div className="flex items-center gap-2 shrink-0 ml-2">
                     <button onClick={() => { setEditTarget(user.id); setEditRole(user.role); }} className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${user.role === "admin" ? "bg-accent-600/15 text-accent-400" : user.role === "suspended" ? "bg-danger-500/15 text-danger-400" : "bg-accent-500/15 text-accent-400"}`}>{user.role}</button>
+                    {!isSelf(user.id) && user.role !== "admin" && user.role !== "suspended" && (
+                      <button
+                        onClick={() => handleImpersonate(user)}
+                        disabled={impersonatingId === user.id}
+                        className="px-2 py-1 text-xs rounded bg-accent-500/15 text-accent-300 transition-colors disabled:opacity-50"
+                        title="Sign in as this user (30m audited session)"
+                      >
+                        {impersonatingId === user.id ? "Switching..." : "Login As"}
+                      </button>
+                    )}
                     {!isSelf(user.id) && (
                       <button
                         onClick={() => handleToggleSuspend(user)}

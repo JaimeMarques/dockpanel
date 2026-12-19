@@ -523,6 +523,9 @@ async fn main() {
                 }
                 tracing::info!("Token blacklist cleaned: {} -> {} entries (reloaded from DB)", bl_count, bl.len());
             }
+            // Clean expired impersonation sessions
+            let _ = sqlx::query("DELETE FROM impersonation_sessions WHERE expires_at <= NOW()")
+                .execute(&bl_db).await;
             // Clean expired rate limit entries
             let now = Instant::now();
             let window_15m = Duration::from_secs(900);

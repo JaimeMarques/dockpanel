@@ -551,6 +551,8 @@ pub fn issue_session_pub(
         exp: (now + chrono::Duration::hours(2)).timestamp() as usize,
         jti: Some(jti.clone()),
         key_id: None,
+        impersonated_by: None,
+        impersonator_email: None,
     };
 
     let token = encode(
@@ -565,6 +567,43 @@ pub fn issue_session_pub(
         "token={token}; Path=/; HttpOnly{secure_flag}; SameSite=Lax; Max-Age=7200"
     );
     Ok((token, cookie, jti))
+}
+
+/// Issue a time-limited (30 minute) impersonation session JWT + cookie.
+pub fn issue_impersonation_session(
+    state: &AppState,
+    target: &User,
+    admin_id: uuid::Uuid,
+    admin_email: &str,
+    headers: &HeaderMap,
+) -> Result<(String, String, String, chrono::DateTime<chrono::Utc>), ApiError> {
+    let now = chrono::Utc::now();
+    let expires_at = now + chrono::Duration::minutes(30);
+    let jti = uuid::Uuid::new_v4().to_string();
+    let claims = Claims {
+        sub: target.id,
+        email: target.email.clone(),
+        role: target.role.clone(),
+        iat: now.timestamp() as usize,
+        exp: expires_at.timestamp() as usize,
+        jti: Some(jti.clone()),
+        key_id: None,
+        impersonated_by: Some(admin_id),
+        impersonator_email: Some(admin_email.to_string()),
+    };
+
+    let token = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+    )
+    .map_err(|e| internal_error("impersonate", e))?;
+
+    let secure_flag = cookie_secure_flag(headers);
+    let cookie = format!(
+        "token={token}; Path=/; HttpOnly{secure_flag}; SameSite=Lax; Max-Age=1800"
+    );
+    Ok((token, cookie, jti, expires_at))
 }
 
 fn record_login_attempt(
@@ -668,7 +707,149 @@ pub async fn me(AuthUser(claims): AuthUser) -> Json<serde_json::Value> {
         "id": claims.sub,
         "email": claims.email,
         "role": claims.role,
+        "impersonating": claims.is_impersonating(),
+        "impersonated_by": claims.impersonated_by,
+        "impersonator_email": claims.impersonator_email,
     }))
+}
+
+/// POST /api/auth/stop-impersonating — End an active impersonation session and
+/// restore the originating administrator's session.
+pub async fn stop_impersonating(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<serde_json::Value>), ApiError> {
+    let admin_id = claims.impersonated_by.ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "Current session is not impersonating another user")
+    })?;
+    let imp_jti = claims.jti.as_deref().ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "Impersonation session token is missing JTI")
+    })?;
+
+    // Verify server-side impersonation record still exists and has not expired.
+    let rec: Option<(uuid::Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT admin_user_id, admin_jti FROM impersonation_sessions \
+         WHERE jti = $1 AND admin_user_id = $2 AND target_user_id = $3 AND expires_at > NOW()",
+    )
+    .bind(imp_jti)
+    .bind(admin_id)
+    .bind(claims.sub)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("stop impersonating lookup", e))?;
+
+    let (_stored_admin_id, admin_jti) = rec.ok_or_else(|| {
+        err(StatusCode::UNAUTHORIZED, "Impersonation session has expired or was revoked")
+    })?;
+
+    // If the originating admin's session was revoked in the meantime, refuse restoration.
+    if let Some(ref orig_jti) = admin_jti {
+        let blacklisted = state.token_blacklist.read().await.contains(orig_jti);
+        if blacklisted {
+            return Err(err(
+                StatusCode::UNAUTHORIZED,
+                "Original administrator session was revoked. Please sign in again.",
+            ));
+        }
+    }
+
+    // Verify the originating user is still an active administrator.
+    let admin_user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(admin_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("stop impersonating admin", e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Originating admin account no longer exists"))?;
+
+    if admin_user.role != "admin" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Originating account is no longer an administrator",
+        ));
+    }
+
+    // Re-check panel IP allowlist and lockdown before minting the restored session.
+    enforce_panel_ip_allowlist(&state.db, &headers).await?;
+    if admin_user.role != "admin" && security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    // Blacklist the impersonation JWT and delete its session record.
+    {
+        let mut blacklist = state.token_blacklist.write().await;
+        blacklist.insert(imp_jti.to_string());
+    }
+    let _ = sqlx::query(
+        "INSERT INTO token_blacklist (jti, expires_at) VALUES ($1, NOW() + INTERVAL '1 hour') ON CONFLICT DO NOTHING",
+    )
+    .bind(imp_jti)
+    .execute(&state.db)
+    .await;
+    let _ = sqlx::query("DELETE FROM impersonation_sessions WHERE jti = $1")
+        .bind(imp_jti)
+        .execute(&state.db)
+        .await;
+    let _ = sqlx::query("DELETE FROM user_sessions WHERE jti = $1")
+        .bind(imp_jti)
+        .execute(&state.db)
+        .await;
+
+    // Mint a fresh admin session.
+    let (_token, cookie, jti) = issue_session_pub(&state, &admin_user, &headers)?;
+    let ip = crate::routes::client_ip(&headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let _ = sqlx::query(
+        "INSERT INTO user_sessions (user_id, jti, ip_address, user_agent) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(admin_user.id)
+    .bind(&jti)
+    .bind(&ip)
+    .bind(&ua)
+    .execute(&state.db)
+    .await;
+
+    activity::log_activity(
+        &state.db,
+        admin_user.id,
+        &admin_user.email,
+        "user.impersonate_end",
+        Some("user"),
+        Some(&claims.email),
+        None,
+        ip.as_deref(),
+        None,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db,
+        "user.impersonate_end",
+        Some(&admin_user.email),
+        ip.as_deref(),
+        Some("user"),
+        Some(&claims.email),
+        None,
+        None,
+        "info",
+        None,
+    )
+    .await;
+
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({
+            "user": {
+                "id": admin_user.id,
+                "email": admin_user.email,
+                "role": admin_user.role,
+                "impersonating": false,
+            }
+        })),
+    ))
 }
 
 // ─── SaaS Registration & Password Reset ────────────────────────────────────
@@ -1383,6 +1564,7 @@ pub async fn twofa_setup(
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("configure 2FA")?;
     // Check if already enabled
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
@@ -1449,6 +1631,7 @@ pub async fn twofa_enable(
     headers: HeaderMap,
     Json(body): Json<TwoFaVerifyRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("enable 2FA")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1736,6 +1919,7 @@ pub async fn twofa_disable(
     headers: HeaderMap,
     Json(body): Json<TwoFaDisableRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("disable 2FA")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1834,6 +2018,7 @@ pub async fn twofa_regenerate_recovery_codes(
     headers: HeaderMap,
     Json(body): Json<TwoFaRegenerateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("regenerate 2FA recovery codes")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1963,6 +2148,7 @@ pub async fn change_password(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("change password")?;
     let current = body.get("current_password").and_then(|v| v.as_str())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Current password required"))?;
     let new_pass = body.get("new_password").and_then(|v| v.as_str())
@@ -2131,6 +2317,7 @@ pub async fn revoke_session(
     AuthUser(claims): AuthUser,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("revoke user sessions")?;
     // Get the JTI for this session (must belong to the current user)
     let session: Option<(String,)> = sqlx::query_as(
         "SELECT jti FROM user_sessions WHERE id = $1 AND user_id = $2",

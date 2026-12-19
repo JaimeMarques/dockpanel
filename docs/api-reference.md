@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 854 REST endpoints (552 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -62,6 +62,7 @@ Get the authenticated user's profile.
 | POST | `/api/auth/reset-password` | Reset password with token |
 | POST | `/api/auth/change-password` | Change password (authenticated) |
 | POST | `/api/auth/revoke-all` | Revoke all sessions |
+| POST | `/api/auth/stop-impersonating` | End an admin impersonation session and restore the admin's own |
 | POST | `/api/auth/2fa/setup` | Get TOTP QR code |
 | POST | `/api/auth/2fa/enable` | Enable 2FA with verification code |
 | POST | `/api/auth/2fa/disable` | Disable 2FA (TOTP or recovery code) |
@@ -649,6 +650,7 @@ Create a webhook integration.
 | POST | `/api/users/{id}/reset-password` | Set a new password for a user |
 | POST | `/api/users/{id}/toggle-suspend` | Suspend or restore a user |
 | POST | `/api/users/{id}/reset-2fa` | Clear a user's 2FA enrolment |
+| POST | `/api/users/{id}/impersonate` | Sign in as a non-admin user for 30 minutes (audited) |
 
 ### Teams (7)
 

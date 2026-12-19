@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     Json,
 };
 use uuid::Uuid;
@@ -715,9 +715,136 @@ pub async fn remove(
     })))
 }
 
+/// Pure validation for admin impersonation targets.
+fn validate_impersonation_target(
+    caller_id: Uuid,
+    caller_is_impersonating: bool,
+    target_id: Uuid,
+    target_role: &str,
+) -> Result<(), ApiError> {
+    if caller_is_impersonating {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Stop your current impersonation session before impersonating another user",
+        ));
+    }
+    if target_id == caller_id {
+        return Err(err(StatusCode::BAD_REQUEST, "Cannot impersonate your own account"));
+    }
+    if target_role == "admin" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Cannot impersonate an administrator account",
+        ));
+    }
+    if target_role == "suspended" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Cannot impersonate a suspended user",
+        ));
+    }
+    Ok(())
+}
+
+/// POST /api/users/{id}/impersonate — Start a time-limited (30m), audited
+/// admin impersonation session as a non-admin user.
+pub async fn impersonate(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<serde_json::Value>), ApiError> {
+    let target: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("impersonate user", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    validate_impersonation_target(claims.sub, claims.is_impersonating(), target.id, &target.role)?;
+
+    let (_token, cookie, imp_jti, expires_at) = crate::routes::auth::issue_impersonation_session(
+        &state,
+        &target,
+        claims.sub,
+        &claims.email,
+        &headers,
+    )?;
+
+    sqlx::query(
+        "INSERT INTO impersonation_sessions (jti, admin_user_id, admin_jti, target_user_id, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&imp_jti)
+    .bind(claims.sub)
+    .bind(&claims.jti)
+    .bind(target.id)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("impersonate insert", e))?;
+
+    let ip = crate::routes::client_ip(&headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| format!("Impersonated by {} ({s})", claims.email));
+    let _ = sqlx::query(
+        "INSERT INTO user_sessions (user_id, jti, ip_address, user_agent) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(target.id)
+    .bind(&imp_jti)
+    .bind(&ip)
+    .bind(&ua)
+    .execute(&state.db)
+    .await;
+
+    tracing::info!("Admin {} started impersonating {}", claims.email, target.email);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.impersonate_start",
+        Some("user"), Some(&target.email), Some("30m session"), ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.impersonate_start", Some(&claims.email), ip.as_deref(),
+        Some("user"), Some(&target.email), Some("30m session"), None, "warning",
+        claims.key_id,
+    )
+    .await;
+
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({
+            "user": {
+                "id": target.id,
+                "email": target.email,
+                "role": target.role,
+                "impersonating": true,
+                "impersonated_by": claims.sub,
+                "impersonator_email": claims.email,
+            },
+            "expires_at": expires_at,
+        })),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impersonation_validation_blocks_self_admin_suspended_and_chaining() {
+        let admin_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        assert!(validate_impersonation_target(admin_id, false, user_id, "user").is_ok());
+        assert!(validate_impersonation_target(admin_id, false, user_id, "client").is_ok());
+        assert!(validate_impersonation_target(admin_id, false, admin_id, "admin").is_err());
+        assert!(validate_impersonation_target(admin_id, false, user_id, "admin").is_err());
+        assert!(validate_impersonation_target(admin_id, false, user_id, "suspended").is_err());
+        assert!(validate_impersonation_target(admin_id, true, user_id, "user").is_err());
+    }
 
     #[test]
     fn the_role_message_names_every_assignable_role() {
