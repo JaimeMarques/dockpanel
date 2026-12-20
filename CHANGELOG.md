@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Route a URL prefix to a Unix socket or loopback port with per-route WebSocket, buffering, logging and cache controls. Preserve route, redirect and authentication includes when regenerating nginx configuration. Configure frame policy and exact, prefix or domain redirects per site.
 - Install host MySQL packages or register a local MySQL server as an application database source, and offer it directly in **Create Database** (`MySQL (Native)`) for both administrators and non-admin site owners on that server. Use installed MySQL clients where available. DockPanel itself still uses PostgreSQL.
 - Open DNS zone management (both Cloudflare and PowerDNS — zones, records, DNSSEC, propagation, health check, changelog, and Cloudflare zone settings/cache/token rotation) to non-admin accounts (`user`, `reseller`, and transferred zones for `client`), strictly owner-scoped by `user_id`, with administrator zone transfer (`POST /api/dns/zones/{id}/transfer`) and admin ownership listing (`GET /api/admin/dns/zones`). PowerDNS AXFR/NOTIFY replication stays administrator-only.
+## [2.272.0]
+
+### Fixed — the installer says why it stopped when GitHub's API quota is spent
+
+- On a server whose IP had used up GitHub's 60 anonymous API requests an hour (a shared or NATed address does this easily), `install.sh` stopped at "Step 9/15: Downloading Pre-built Binaries" with exit code 1 and no message, and the same lookup in `update.sh` ended the same way. The installer and the updater now fall back to the github.com release redirect, which that quota does not count, and when both routes fail they print the "Could not determine latest release" message with a hint to pin a version (`DOCKPANEL_VERSION=vX.Y.Z`). (#232)
 
 ## [2.271.0]
 

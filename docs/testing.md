@@ -1,6 +1,6 @@
 # How DockPanel Is Tested
 
-> **Reflects v2.271.0.** The version stamp, the template count and every
+> **Reflects v2.272.0.** The version stamp, the template count and every
 > assertion total on this page are checked against the source by
 > `tests/docs-claims-pin-e2e.sh`, so this page cannot quietly fall behind the
 > code it describes.
@@ -618,6 +618,7 @@ survivable. Two-hundred-thirteen suites, **5512 assertions**:
 | `native-mysql-pin-e2e.sh` | 16 |
 | `bare-metal-ingress-pin-e2e.sh` | 16 |
 | `user-dns-and-local-mysql-pin-e2e.sh` | 17 |
+| `latest-release-lookup-pin-e2e.sh` | 19 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
