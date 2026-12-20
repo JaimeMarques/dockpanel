@@ -46,7 +46,12 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# RestrictSUIDSGID is deliberately NOT set. systemd answers openat2(2) with
+# ENOSYS under it (the call's flags live in a struct seccomp cannot inspect), and
+# GNU tar >= 1.35 opens every subdirectory with openat2 and does not fall back:
+# any `tar x` of an archive with a directory failed with "Cannot open: Function
+# not implemented". Release upload, backup restore and migration all extract
+# with tar. Setuid/setgid bits are still kept out by --no-same-permissions.
 LockPersonality=yes
 RestrictNamespaces=~user
 # Paths that only exist on some distros or only after a service is installed
