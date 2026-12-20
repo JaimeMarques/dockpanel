@@ -187,7 +187,6 @@ mod tests {
             "PrivateTmp=yes",
             "ProtectKernelTunables=yes",
             "ProtectControlGroups=yes",
-            "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
             "RestrictNamespaces=~user",
         ] {
@@ -197,6 +196,14 @@ mod tests {
                  disabled exactly these, and this module exists to stop that shipping again"
             );
         }
+        // tar >= 1.35 needs openat2(2); systemd turns that into ENOSYS under
+        // RestrictSUIDSGID, which broke every extraction containing a directory.
+        assert!(
+            !AGENT_UNIT
+                .lines()
+                .any(|l| l.trim_start().starts_with("RestrictSUIDSGID=")),
+            "RestrictSUIDSGID makes openat2 return ENOSYS and breaks tar extraction"
+        );
         assert!(
             !AGENT_UNIT.contains("ProtectSystem=no"),
             "the compiled-in unit turns the sandbox off"

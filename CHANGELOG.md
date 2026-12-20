@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — archive extraction on current distros
+
+- Uploading a release, restoring a backup and migrating all failed with `tar: …: Cannot open: Function not implemented` on any archive containing a directory (seen on Ubuntu with systemd 259 and tar 1.35). The agent unit's `RestrictSUIDSGID=yes` makes systemd answer `openat2(2)` with ENOSYS, and tar 1.35 uses `openat2` for every subdirectory without a fallback. The directive is removed from the unit (existing boxes pick this up through the unit self-heal at the next restart); `NoNewPrivileges`, the filesystem sandbox, and `--no-same-permissions` on extraction still keep setuid/setgid bits out. The unit test now pins its absence and explains why.
+
 ### Added — bare-metal application hosting
 
 - Compile native Rust sites from Git on the server, manually or on a push to the configured branch. Cargo and its children run under the lower of the site and owner CPU limits. A failed build leaves the current release serving traffic.
