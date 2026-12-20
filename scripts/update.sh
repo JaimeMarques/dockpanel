@@ -204,7 +204,10 @@ API_BIN="/usr/local/bin/dockpanel-api"
 CLI_BIN="/usr/local/bin/dockpanel"
 MCP_BIN="/usr/local/bin/dockpanel-mcp"
 INSTALL_FROM_RELEASE="${INSTALL_FROM_RELEASE:-0}"
-GITHUB_REPO="ovexro/dockpanel"
+# Follow the checkout's own origin so a fork updates from itself, not from upstream.
+# DOCKPANEL_REPO=owner/name overrides; falls back to upstream when origin is not GitHub.
+GITHUB_REPO="${DOCKPANEL_REPO:-$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null | sed -nE 's#^(https://github\.com/|git@github\.com:)([^/]+/[^/]+)$#\2#p' | sed 's#\.git$##')}"
+GITHUB_REPO="${GITHUB_REPO:-ovexro/dockpanel}"
 
 # ── Mode detection (must run BEFORE self-refresh) ─────────────────────────
 # Self-refresh is gated on INSTALL_FROM_RELEASE=1, so the auto-detect that
