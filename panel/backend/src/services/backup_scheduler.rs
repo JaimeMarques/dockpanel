@@ -222,8 +222,10 @@ async fn run_scheduled_backup(
     let agent_body = serde_json::json!({ "databases": site_dbs.specs });
 
     let agent_path = format!("/backups/{}/create", row.domain);
+    // `post` caps the call at 60s; the agent's own limits are far longer, so a large
+    // site was recorded as failed while its archive was still being written.
     let backup_result = agent
-        .post(&agent_path, Some(agent_body))
+        .post_long(&agent_path, Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS)
         .await
         .map_err(|e| format!("Backup creation failed: {e}"))?;
 
