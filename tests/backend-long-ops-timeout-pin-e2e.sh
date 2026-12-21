@@ -75,6 +75,7 @@ long_call routes/backups.rs         '"/backups/{}/restore/{}", domain_clone, fil
 long_call routes/deploy.rs          '"/backups/{}/create", domain'                    $B "pre-deploy snapshot"
 long_call routes/deploy.rs          'let restore_path = format!("/backups/{}/restore/{}", domain, filename)' $B "auto-rollback restore" 1 3
 long_call services/backup_policy_executor.rs '"/backups/{domain}/create"'             $B "scheduled site backup (both attempts)" 1 1
+long_call services/backup_scheduler.rs '"/backups/{}/create", row.domain'             $B "per-site scheduled backup" 0 6
 # GH #225: the dump path is chosen first (container `/db-backups/dump` or an
 # external server's `/external-db/dump`), so the anchor is the call that uses it.
 # The wait is `budget`: BACKUP_OP_TIMEOUT_SECS for a container dump, the longer

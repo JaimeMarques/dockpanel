@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a scheduled site backup is no longer cut off after 60 seconds
+
+- A site's own backup schedule gave up on the agent after 60 seconds, so any site whose archive took longer was reported as "Backup failed" every night. Manual backups and backup policies already waited up to 11 minutes; the per-site schedule now does the same.
+
 ### Fixed — turning on Webmail SSO no longer locks every mailbox out on Dovecot 2.4
 
 - On Dovecot 2.4 (Debian 13, Ubuntu 26.04), updating or installing Roundcube with one-click SSO broke every mailbox login on the server. IMAP and SMTP logins for every domain failed, and the Webmail button opened Roundcube on a login failure. The SSO master-user drop-in (`99-dockpanel-master.conf`) named its passdb `passwd-file`, the same name as the mailbox passdb in `99-dockpanel.conf`. Dovecot 2.4 treats two blocks with one name as a single block, so the mailbox passdb became a master-only passdb. Every Webmail click rewrote the drop-in to that template, so fixing the file by hand did not hold.
