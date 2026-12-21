@@ -318,6 +318,12 @@ async fn main() {
     // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
     tokio::spawn(routes::mail::heal_postfix_submissions());
 
+    // Give a pre-existing Webmail SSO master passdb its own name. On Dovecot 2.4
+    // the old drop-in shared the mailbox passdb's name, merged into it, and
+    // locked every mailbox out until the next Webmail click rewrote it. No-op
+    // unless the drop-in is in that exact colliding shape.
+    tokio::spawn(routes::mail::heal_dovecot_master_passdb());
+
     // Earlier versions pointed PHP `mail()` at a relay it could not use (#193).
     tokio::spawn(services::smtp::remove_php_sendmail_override());
 
