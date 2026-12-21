@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — turning on Webmail SSO no longer locks every mailbox out on Dovecot 2.4
+
+- On Dovecot 2.4 (Debian 13, Ubuntu 26.04), updating or installing Roundcube with one-click SSO broke every mailbox login on the server. IMAP and SMTP logins for every domain failed, and the Webmail button opened Roundcube on a login failure. The SSO master-user drop-in (`99-dockpanel-master.conf`) named its passdb `passwd-file`, the same name as the mailbox passdb in `99-dockpanel.conf`. Dovecot 2.4 treats two blocks with one name as a single block, so the mailbox passdb became a master-only passdb. Every Webmail click rewrote the drop-in to that template, so fixing the file by hand did not hold.
+- The master passdb is now `passdb dockpanel-master { driver = passwd-file ... }`. When the agent starts and finds a drop-in in the old colliding shape, it rewrites it, checks the result with `doveconf -n`, and reloads Dovecot. A box that already has the broken file recovers on upgrade, without anyone clicking Webmail. Any other drop-in is left alone, including one an admin edited. Dovecot 2.3 boxes are unaffected (their blocks are unnamed) and see no change.
+- Webmail Install and the Webmail button now check the master drop-in with `doveconf -n` before reloading Dovecot. Before, they wrote the file and reloaded without checking. If Dovecot refuses the new drop-in, the previous file is put back (or removed, if there was none), Dovecot is not reloaded. The Webmail button then fails with Dovecot's reason; Webmail Install logs it and finishes without SSO. A bad template can no longer take mail down through a single click.
+
 ### Fixed — archive extraction on current distros
 
 - Uploading a release, restoring a backup and migrating all failed with `tar: …: Cannot open: Function not implemented` on any archive containing a directory (seen on Ubuntu with systemd 259 and tar 1.35). The agent unit's `RestrictSUIDSGID=yes` makes systemd answer `openat2(2)` with ENOSYS, and tar 1.35 uses `openat2` for every subdirectory without a fallback. The directive is removed from the unit (existing boxes pick this up through the unit self-heal at the next restart); `NoNewPrivileges`, the filesystem sandbox, and `--no-same-permissions` on extraction still keep setuid/setgid bits out. The unit test now pins its absence and explains why.

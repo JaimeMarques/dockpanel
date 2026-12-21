@@ -96,6 +96,46 @@ const DOVECOT_MASTER_USER: &str = "dockpanel_sso";
 const DOVECOT_MASTER_USERS_FILE: &str = "/etc/dovecot/master-users";
 const DOVECOT_MASTER_KEY_FILE: &str = "/etc/dockpanel/mail/dovecot-master.key";
 const DOVECOT_MASTER_CONF: &str = "/etc/dovecot/conf.d/99-dockpanel-master.conf";
+/// Name of the Dovecot 2.4 passdb block that holds the Webmail SSO master user.
+///
+/// It must differ from every other passdb name on the box, above all the
+/// mailbox passdb `mail_install` writes into `99-dockpanel.conf`
+/// (`passdb passwd-file`). Dovecot 2.4 settings are named filters, and two
+/// `passdb` blocks with the same name are one block: the master file's
+/// `master = yes` and `result_success = continue` land on the mailbox passdb.
+/// That turns the mailbox passdb into a master-only passdb, so every
+/// ordinary IMAP/SMTP login on every domain fails. The SSO login fails too,
+/// because the master user is then looked up in `/etc/dovecot/users`.
+/// Dovecot 2.3 has no such merge, since its `passdb { }` blocks are unnamed.
+const DOVECOT_MASTER_PASSDB: &str = "dockpanel-master";
+/// Dovecot 2.4 mailbox storage and authentication, written by `mail_install`
+/// into `99-dockpanel.conf`. Its passdb is named `passwd-file`; see
+/// [`DOVECOT_MASTER_PASSDB`] for why no other passdb may reuse that name.
+const DOVECOT_V24_MAIL_AND_AUTH: &str = r#"mail_driver = maildir
+mail_path = /var/vmail/%{user | domain}/%{user | username}
+mail_inbox_path =
+mail_uid = 5000
+mail_gid = 5000
+first_valid_uid = 5000
+
+# Authentication
+passdb passwd-file {
+  passwd_file_path = /etc/dovecot/users
+}
+
+userdb passwd-file {
+  passwd_file_path = /etc/dovecot/users
+  fields {
+    uid:default = 5000
+    gid:default = 5000
+    home:default = /var/vmail/%{user | domain}/%{user | username}
+  }
+}
+
+protocol lmtp {
+  auth_username_format = %{user}
+}
+"#;
 const POSTFIX_VIRTUAL_DOMAINS: &str = "/etc/postfix/virtual_domains";
 const POSTFIX_VIRTUAL_MAILBOX: &str = "/etc/postfix/virtual_mailbox_maps";
 const POSTFIX_VIRTUAL_ALIAS: &str = "/etc/postfix/virtual_alias_maps";
@@ -484,31 +524,7 @@ non_smtpd_milters = {OPENDKIM_MILTER}
         //      the LMTP delivery agent has no permission to create. Blanked so
         //      INBOX falls back to `mail_path` like every other mailbox, matching
         //      the only behaviour that ever existed pre-2.4.
-        r#"mail_driver = maildir
-mail_path = /var/vmail/%{user | domain}/%{user | username}
-mail_inbox_path =
-mail_uid = 5000
-mail_gid = 5000
-first_valid_uid = 5000
-
-# Authentication
-passdb passwd-file {
-  passwd_file_path = /etc/dovecot/users
-}
-
-userdb passwd-file {
-  passwd_file_path = /etc/dovecot/users
-  fields {
-    uid:default = 5000
-    gid:default = 5000
-    home:default = /var/vmail/%{user | domain}/%{user | username}
-  }
-}
-
-protocol lmtp {
-  auth_username_format = %{user}
-}
-"#
+        DOVECOT_V24_MAIL_AND_AUTH
     } else {
         r#"mail_location = maildir:/var/vmail/%d/%n
 mail_uid = 5000
@@ -2008,6 +2024,96 @@ fn dovecot_ssha256_hash(secret: &str, salt: &[u8; 8]) -> String {
     format!("{{SSHA256}}{}", base64::engine::general_purpose::STANDARD.encode(combined))
 }
 
+/// Serialises writes to [`DOVECOT_MASTER_CONF`]. The startup heal and an SSO
+/// click or Webmail install arriving while the agent starts would otherwise
+/// both stage through the same `<path>.tmp`.
+static DOVECOT_MASTER_CONF_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whether the startup heal should rewrite the master drop-in.
+///
+/// Only the known-broken shape qualifies: on Dovecot 2.4, a top-level
+/// `passdb passwd-file {` block, which merges into the mailbox passdb of the
+/// same name. Everything else is left alone: the current template, any 2.3
+/// drop-in (2.3 blocks never merge), or an admin's own edit. Those keep their
+/// existing owners, Webmail Install and the SSO click.
+fn master_conf_needs_heal(current: &str, v24: bool) -> bool {
+    v24 && current.lines().any(|l| l.trim() == "passdb passwd-file {")
+}
+
+/// Ask Dovecot whether the configuration on disk parses (`doveconf -n`).
+/// `Err` carries the reason, either doveconf's own message or why it could not
+/// run, for the caller's error or log line.
+async fn doveconf_accepts_config() -> Result<(), String> {
+    match safe_command("doveconf").arg("-n").output().await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reason: String = stderr.trim().chars().take(400).collect();
+            Err(format!("doveconf rejected it: {reason}"))
+        }
+        Err(e) => Err(format!("doveconf could not run: {e}")),
+    }
+}
+
+/// Write `desired` to `path` and keep it only if `check` accepts the result.
+///
+/// When the check refuses or cannot run, `previous` is put back: the file's
+/// earlier content, or no file at all when there was none. The box is left
+/// exactly as it was, and Dovecot is never reloaded onto a configuration nobody
+/// checked. A reload with a config that does not parse leaves the running
+/// Dovecot on its old settings, but the next start fails and takes all mail
+/// down with it. Callers writing [`DOVECOT_MASTER_CONF`] hold
+/// [`DOVECOT_MASTER_CONF_LOCK`].
+async fn write_conf_checked<F, Fut>(path: &str, previous: Option<&str>, desired: &str, check: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    write_file_atomic(path, desired).await.map_err(|e| format!("could not write {path}: {e}"))?;
+    let Err(reason) = check().await else {
+        return Ok(());
+    };
+    let restored = match previous {
+        Some(content) => write_file_atomic(path, content).await,
+        None => tokio::fs::remove_file(path).await.map_err(|e| e.to_string()),
+    };
+    match restored {
+        Ok(()) => Err(format!("{reason}; restored the previous {path}")),
+        Err(e) => Err(format!("{reason}; restoring the previous {path} also failed: {e}")),
+    }
+}
+
+/// The `99-dockpanel-master.conf` drop-in that adds the Webmail SSO master user.
+///
+/// On 2.4 the passdb is named [`DOVECOT_MASTER_PASSDB`] and names its driver
+/// explicitly. Naming the block after the driver (`passdb passwd-file`) merged
+/// it into the mailbox passdb and locked every mailbox out.
+fn dovecot_master_conf(v24: bool) -> String {
+    if v24 {
+        format!(
+            "# DockPanel Webmail SSO master user\n\
+             auth_master_user_separator = *\n\
+             passdb {DOVECOT_MASTER_PASSDB} {{\n\
+               driver = passwd-file\n\
+               passwd_file_path = {DOVECOT_MASTER_USERS_FILE}\n\
+               master = yes\n\
+               result_success = continue\n\
+             }}\n"
+        )
+    } else {
+        format!(
+            "# DockPanel Webmail SSO master user\n\
+             auth_master_user_separator = *\n\
+             passdb {{\n\
+               driver = passwd-file\n\
+               args = {DOVECOT_MASTER_USERS_FILE}\n\
+               master = yes\n\
+               pass = yes\n\
+             }}\n"
+        )
+    }
+}
+
 /// Ensure Dovecot has a master user (`dockpanel_sso`) configured for passwordless
 /// panel-brokered Webmail SSO, and return the local master secret.
 async fn ensure_dovecot_master_user() -> Result<String, ApiErr> {
@@ -2043,35 +2149,23 @@ async fn ensure_dovecot_master_user() -> Result<String, ApiErr> {
         needs_reload = true;
     }
 
-    let v24 = dovecot_needs_v24_syntax().await;
-    let desired_conf = if v24 {
-        format!(
-            "# DockPanel Webmail SSO master user\n\
-             auth_master_user_separator = *\n\
-             passdb passwd-file {{\n\
-               passwd_file_path = {DOVECOT_MASTER_USERS_FILE}\n\
-               master = yes\n\
-               result_success = continue\n\
-             }}\n"
-        )
-    } else {
-        format!(
-            "# DockPanel Webmail SSO master user\n\
-             auth_master_user_separator = *\n\
-             passdb {{\n\
-               driver = passwd-file\n\
-               args = {DOVECOT_MASTER_USERS_FILE}\n\
-               master = yes\n\
-               pass = yes\n\
-             }}\n"
-        )
-    };
+    let desired_conf = dovecot_master_conf(dovecot_needs_v24_syntax().await);
 
-    let existing_conf = tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await.unwrap_or_default();
-    if existing_conf != desired_conf {
-        write_file_atomic(DOVECOT_MASTER_CONF, &desired_conf).await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Dovecot master config: {e}")))?;
-        needs_reload = true;
+    {
+        let _guard = DOVECOT_MASTER_CONF_LOCK.lock().await;
+        let existing_conf = match tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to read Dovecot master config: {e}")));
+            }
+        };
+        if existing_conf.as_deref() != Some(desired_conf.as_str()) {
+            write_conf_checked(DOVECOT_MASTER_CONF, existing_conf.as_deref(), &desired_conf, doveconf_accepts_config)
+                .await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Dovecot refused the Webmail SSO master config ({e})")))?;
+            needs_reload = true;
+        }
     }
 
     if needs_reload {
@@ -3277,6 +3371,49 @@ pub async fn heal_postfix_submissions() {
     }
 }
 
+/// Repair a Webmail SSO master drop-in left in the colliding Dovecot 2.4 shape.
+///
+/// `99-dockpanel-master.conf` is otherwise rewritten only by Webmail Install
+/// and by an SSO click. A 2.4 box that enabled SSO before the master passdb
+/// got its own name ([`DOVECOT_MASTER_PASSDB`]) has every mailbox login
+/// failing until someone clicks Webmail. This repairs it when the agent starts.
+///
+/// It acts only on the known-broken shape ([`master_conf_needs_heal`]) and
+/// otherwise does nothing. The new file goes through [`write_conf_checked`]:
+/// `doveconf -n` must accept it before Dovecot reloads, or the previous file is
+/// put back. That previous file is the broken one, but restoring it leaves the
+/// box exactly as it was rather than in a state nobody checked.
+pub async fn heal_dovecot_master_passdb() {
+    let _guard = DOVECOT_MASTER_CONF_LOCK.lock().await;
+    let Ok(current) = tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await else {
+        return;
+    };
+    let v24 = dovecot_needs_v24_syntax().await;
+    if !master_conf_needs_heal(&current, v24) {
+        return;
+    }
+    let desired = dovecot_master_conf(v24);
+    if let Err(e) = write_conf_checked(DOVECOT_MASTER_CONF, Some(&current), &desired, doveconf_accepts_config).await {
+        tracing::warn!("Did not heal {DOVECOT_MASTER_CONF}: {e}");
+        return;
+    }
+    restore_mail_selinux_labels().await;
+    match safe_command("systemctl").args(["reload", "dovecot"]).output().await {
+        Ok(out) if out.status.success() => {
+            tracing::info!("Healed {DOVECOT_MASTER_CONF}: the Webmail SSO master passdb no longer merges into the mailbox passdb");
+        }
+        Ok(out) => tracing::warn!(
+            "Healed {DOVECOT_MASTER_CONF} on disk, but `systemctl reload dovecot` failed ({}); \
+             mailbox logins stay broken until Dovecot is restarted",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => tracing::warn!(
+            "Healed {DOVECOT_MASTER_CONF} on disk, but could not run `systemctl reload dovecot` ({e}); \
+             mailbox logins stay broken until Dovecot is restarted"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3292,6 +3429,182 @@ mod tests {
     }
 
     use super::*;
+
+    /// Names of the top-level `passdb <name> {` blocks in a Dovecot 2.4 config.
+    fn passdb_block_names(conf: &str) -> Vec<String> {
+        conf.lines()
+            .filter_map(|l| l.trim().strip_prefix("passdb "))
+            .filter_map(|rest| rest.strip_suffix('{'))
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The live outage this guards: the 2.4 master drop-in was written as
+    /// `passdb passwd-file`, which Dovecot merged into the mailbox passdb of the
+    /// same name in 99-dockpanel.conf. Every mailbox login on the box failed,
+    /// and so did the SSO login itself.
+    #[test]
+    fn dovecot_v24_master_passdb_never_shares_the_mailbox_passdb_name() {
+        let mailbox = passdb_block_names(DOVECOT_V24_MAIL_AND_AUTH);
+        let master = passdb_block_names(&dovecot_master_conf(true));
+        assert_eq!(mailbox, vec!["passwd-file".to_string()]);
+        assert_eq!(master, vec![DOVECOT_MASTER_PASSDB.to_string()]);
+        assert!(mailbox.iter().all(|m| !master.contains(m)), "passdb names collide: {mailbox:?} vs {master:?}");
+    }
+
+    /// A named 2.4 block must say which driver it uses once its name is no
+    /// longer the driver's name, and must still be a master passdb that hands
+    /// the target user on to the mailbox passdb.
+    #[test]
+    fn dovecot_v24_master_conf_names_driver_and_master_settings() {
+        let conf = dovecot_master_conf(true);
+        for line in [
+            "auth_master_user_separator = *",
+            "driver = passwd-file",
+            "passwd_file_path = /etc/dovecot/master-users",
+            "master = yes",
+            "result_success = continue",
+        ] {
+            assert!(conf.lines().any(|l| l.trim() == line), "missing `{line}` in:\n{conf}");
+        }
+        assert!(!conf.contains("passdb passwd-file"), "master passdb reuses the mailbox passdb name:\n{conf}");
+    }
+
+    /// Dovecot 2.3 blocks are unnamed and never merge, so the 2.3 drop-in keeps
+    /// its pre-fix shape and existing 2.3 boxes see no change.
+    #[test]
+    fn dovecot_v23_master_conf_is_unchanged() {
+        assert_eq!(
+            dovecot_master_conf(false),
+            "# DockPanel Webmail SSO master user\n\
+             auth_master_user_separator = *\n\
+             passdb {\n\
+               driver = passwd-file\n\
+               args = /etc/dovecot/master-users\n\
+               master = yes\n\
+               pass = yes\n\
+             }\n"
+        );
+    }
+
+    /// The 2.4 drop-in shipped before this fix, byte for byte.
+    const COLLIDING_V24_MASTER_CONF: &str = "# DockPanel Webmail SSO master user\n\
+         auth_master_user_separator = *\n\
+         passdb passwd-file {\n\
+           passwd_file_path = /etc/dovecot/master-users\n\
+           master = yes\n\
+           result_success = continue\n\
+         }\n";
+
+    /// A 2.4 box holding the old drop-in is repaired at start, and the repair
+    /// is final: the current template never asks for another rewrite.
+    #[test]
+    fn startup_heal_repairs_the_colliding_v24_drop_in_once() {
+        assert!(master_conf_needs_heal(COLLIDING_V24_MASTER_CONF, true));
+        // Indented by hand, the block is still the same colliding block.
+        assert!(master_conf_needs_heal(&COLLIDING_V24_MASTER_CONF.replace("passdb passwd-file", "  passdb passwd-file"), true));
+        assert!(!master_conf_needs_heal(&dovecot_master_conf(true), true));
+    }
+
+    /// The heal stays inside the bug it fixes. It does not touch 2.3 boxes (their
+    /// blocks never merge), an admin's edit (for example a drop-in emptied to
+    /// turn master logins off), or anything that does not open a
+    /// `passdb passwd-file` block.
+    #[test]
+    fn startup_heal_leaves_everything_else_alone() {
+        assert!(!master_conf_needs_heal(&dovecot_master_conf(false), false));
+        assert!(!master_conf_needs_heal(COLLIDING_V24_MASTER_CONF, false));
+        assert!(!master_conf_needs_heal("", true));
+        assert!(!master_conf_needs_heal("# master logins disabled by the admin\n", true));
+        assert!(!master_conf_needs_heal("# passdb passwd-file { was here\n", true));
+        assert!(!master_conf_needs_heal("passdb passwd-file-extra {\n}\n", true));
+    }
+
+    /// A fresh directory per test, so parallel tests never share a file.
+    fn checked_write_scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dockpanel-checked-write-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn accept() -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn reject() -> Result<(), String> {
+        Err("doveconf rejected it: unknown setting".to_string())
+    }
+
+    #[tokio::test]
+    async fn checked_write_keeps_a_config_the_check_accepts() {
+        let dir = checked_write_scratch("accept");
+        let path = dir.join("99-dockpanel-master.conf");
+        std::fs::write(&path, "old\n").unwrap();
+        let p = path.to_str().unwrap();
+
+        write_conf_checked(p, Some("old\n"), "new\n", accept).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(!dir.join("99-dockpanel-master.conf.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Webmail click must never leave Dovecot holding a config that
+    /// `doveconf` refused: the old file comes back, byte for byte.
+    #[tokio::test]
+    async fn checked_write_restores_the_previous_config_when_the_check_refuses() {
+        let dir = checked_write_scratch("restore");
+        let path = dir.join("99-dockpanel-master.conf");
+        std::fs::write(&path, COLLIDING_V24_MASTER_CONF).unwrap();
+        let p = path.to_str().unwrap();
+
+        let e = write_conf_checked(p, Some(COLLIDING_V24_MASTER_CONF), "broken\n", reject).await.unwrap_err();
+
+        assert!(e.contains("doveconf rejected it: unknown setting"), "got: {e}");
+        assert!(e.contains("restored the previous"), "got: {e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), COLLIDING_V24_MASTER_CONF);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// First-time install: there was no drop-in, so a refused one is removed
+    /// rather than left behind for the next reload to pick up.
+    #[tokio::test]
+    async fn checked_write_removes_a_new_config_the_check_refuses() {
+        let dir = checked_write_scratch("remove");
+        let path = dir.join("99-dockpanel-master.conf");
+        let p = path.to_str().unwrap();
+
+        let e = write_conf_checked(p, None, "broken\n", reject).await.unwrap_err();
+
+        assert!(e.contains("restored the previous"), "got: {e}");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write that fails never reaches the check.
+    #[tokio::test]
+    async fn checked_write_reports_a_failed_write_without_checking() {
+        let dir = checked_write_scratch("nowrite");
+        let path = dir.join("missing-dir").join("99-dockpanel-master.conf");
+        let p = path.to_str().unwrap();
+        let checked = std::sync::atomic::AtomicBool::new(false);
+
+        let e = write_conf_checked(p, None, "new\n", || async {
+            checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+
+        assert!(e.starts_with("could not write"), "got: {e}");
+        assert!(!checked.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The regression this helper exists for: between s268 and s270 the value
     /// on the line was `inet:127.0.0.1:8891`, and the old code matched the
