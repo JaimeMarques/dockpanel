@@ -2040,6 +2040,49 @@ fn master_conf_needs_heal(current: &str, v24: bool) -> bool {
     v24 && current.lines().any(|l| l.trim() == "passdb passwd-file {")
 }
 
+/// Ask Dovecot whether the configuration on disk parses (`doveconf -n`).
+/// `Err` carries the reason, either doveconf's own message or why it could not
+/// run, for the caller's error or log line.
+async fn doveconf_accepts_config() -> Result<(), String> {
+    match safe_command("doveconf").arg("-n").output().await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reason: String = stderr.trim().chars().take(400).collect();
+            Err(format!("doveconf rejected it: {reason}"))
+        }
+        Err(e) => Err(format!("doveconf could not run: {e}")),
+    }
+}
+
+/// Write `desired` to `path` and keep it only if `check` accepts the result.
+///
+/// When the check refuses or cannot run, `previous` is put back: the file's
+/// earlier content, or no file at all when there was none. The box is left
+/// exactly as it was, and Dovecot is never reloaded onto a configuration nobody
+/// checked. A reload with a config that does not parse leaves the running
+/// Dovecot on its old settings, but the next start fails and takes all mail
+/// down with it. Callers writing [`DOVECOT_MASTER_CONF`] hold
+/// [`DOVECOT_MASTER_CONF_LOCK`].
+async fn write_conf_checked<F, Fut>(path: &str, previous: Option<&str>, desired: &str, check: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    write_file_atomic(path, desired).await.map_err(|e| format!("could not write {path}: {e}"))?;
+    let Err(reason) = check().await else {
+        return Ok(());
+    };
+    let restored = match previous {
+        Some(content) => write_file_atomic(path, content).await,
+        None => tokio::fs::remove_file(path).await.map_err(|e| e.to_string()),
+    };
+    match restored {
+        Ok(()) => Err(format!("{reason}; restored the previous {path}")),
+        Err(e) => Err(format!("{reason}; restoring the previous {path} also failed: {e}")),
+    }
+}
+
 /// The `99-dockpanel-master.conf` drop-in that adds the Webmail SSO master user.
 ///
 /// On 2.4 the passdb is named [`DOVECOT_MASTER_PASSDB`] and names its driver
@@ -2110,10 +2153,17 @@ async fn ensure_dovecot_master_user() -> Result<String, ApiErr> {
 
     {
         let _guard = DOVECOT_MASTER_CONF_LOCK.lock().await;
-        let existing_conf = tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await.unwrap_or_default();
-        if existing_conf != desired_conf {
-            write_file_atomic(DOVECOT_MASTER_CONF, &desired_conf).await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Dovecot master config: {e}")))?;
+        let existing_conf = match tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to read Dovecot master config: {e}")));
+            }
+        };
+        if existing_conf.as_deref() != Some(desired_conf.as_str()) {
+            write_conf_checked(DOVECOT_MASTER_CONF, existing_conf.as_deref(), &desired_conf, doveconf_accepts_config)
+                .await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Dovecot refused the Webmail SSO master config ({e})")))?;
             needs_reload = true;
         }
     }
@@ -3329,11 +3379,10 @@ pub async fn heal_postfix_submissions() {
 /// failing until someone clicks Webmail. This repairs it when the agent starts.
 ///
 /// It acts only on the known-broken shape ([`master_conf_needs_heal`]) and
-/// otherwise does nothing. The new file is checked with `doveconf -n` before
-/// Dovecot reloads. If the check refuses it, or `doveconf` cannot run, the
-/// previous file is put back. That previous file is the broken one, but
-/// restoring it leaves the box exactly as it was rather than in a state nobody
-/// checked.
+/// otherwise does nothing. The new file goes through [`write_conf_checked`]:
+/// `doveconf -n` must accept it before Dovecot reloads, or the previous file is
+/// put back. That previous file is the broken one, but restoring it leaves the
+/// box exactly as it was rather than in a state nobody checked.
 pub async fn heal_dovecot_master_passdb() {
     let _guard = DOVECOT_MASTER_CONF_LOCK.lock().await;
     let Ok(current) = tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await else {
@@ -3344,25 +3393,9 @@ pub async fn heal_dovecot_master_passdb() {
         return;
     }
     let desired = dovecot_master_conf(v24);
-    if let Err(e) = write_file_atomic(DOVECOT_MASTER_CONF, &desired).await {
-        tracing::warn!("Failed to heal {DOVECOT_MASTER_CONF}: {e}");
+    if let Err(e) = write_conf_checked(DOVECOT_MASTER_CONF, Some(&current), &desired, doveconf_accepts_config).await {
+        tracing::warn!("Did not heal {DOVECOT_MASTER_CONF}: {e}");
         return;
-    }
-    match safe_command("doveconf").arg("-n").output().await {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let _ = write_file_atomic(DOVECOT_MASTER_CONF, &current).await;
-            tracing::warn!(
-                "doveconf rejected healed {DOVECOT_MASTER_CONF} ({}); restored previous file",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return;
-        }
-        Err(e) => {
-            let _ = write_file_atomic(DOVECOT_MASTER_CONF, &current).await;
-            tracing::warn!("doveconf unavailable ({e}); restored previous {DOVECOT_MASTER_CONF}");
-            return;
-        }
     }
     restore_mail_selinux_labels().await;
     match safe_command("systemctl").args(["reload", "dovecot"]).output().await {
@@ -3486,6 +3519,91 @@ mod tests {
         assert!(!master_conf_needs_heal("# master logins disabled by the admin\n", true));
         assert!(!master_conf_needs_heal("# passdb passwd-file { was here\n", true));
         assert!(!master_conf_needs_heal("passdb passwd-file-extra {\n}\n", true));
+    }
+
+    /// A fresh directory per test, so parallel tests never share a file.
+    fn checked_write_scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dockpanel-checked-write-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn accept() -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn reject() -> Result<(), String> {
+        Err("doveconf rejected it: unknown setting".to_string())
+    }
+
+    #[tokio::test]
+    async fn checked_write_keeps_a_config_the_check_accepts() {
+        let dir = checked_write_scratch("accept");
+        let path = dir.join("99-dockpanel-master.conf");
+        std::fs::write(&path, "old\n").unwrap();
+        let p = path.to_str().unwrap();
+
+        write_conf_checked(p, Some("old\n"), "new\n", accept).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(!dir.join("99-dockpanel-master.conf.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Webmail click must never leave Dovecot holding a config that
+    /// `doveconf` refused: the old file comes back, byte for byte.
+    #[tokio::test]
+    async fn checked_write_restores_the_previous_config_when_the_check_refuses() {
+        let dir = checked_write_scratch("restore");
+        let path = dir.join("99-dockpanel-master.conf");
+        std::fs::write(&path, COLLIDING_V24_MASTER_CONF).unwrap();
+        let p = path.to_str().unwrap();
+
+        let e = write_conf_checked(p, Some(COLLIDING_V24_MASTER_CONF), "broken\n", reject).await.unwrap_err();
+
+        assert!(e.contains("doveconf rejected it: unknown setting"), "got: {e}");
+        assert!(e.contains("restored the previous"), "got: {e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), COLLIDING_V24_MASTER_CONF);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// First-time install: there was no drop-in, so a refused one is removed
+    /// rather than left behind for the next reload to pick up.
+    #[tokio::test]
+    async fn checked_write_removes_a_new_config_the_check_refuses() {
+        let dir = checked_write_scratch("remove");
+        let path = dir.join("99-dockpanel-master.conf");
+        let p = path.to_str().unwrap();
+
+        let e = write_conf_checked(p, None, "broken\n", reject).await.unwrap_err();
+
+        assert!(e.contains("restored the previous"), "got: {e}");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write that fails never reaches the check.
+    #[tokio::test]
+    async fn checked_write_reports_a_failed_write_without_checking() {
+        let dir = checked_write_scratch("nowrite");
+        let path = dir.join("missing-dir").join("99-dockpanel-master.conf");
+        let p = path.to_str().unwrap();
+        let checked = std::sync::atomic::AtomicBool::new(false);
+
+        let e = write_conf_checked(p, None, "new\n", || async {
+            checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+
+        assert!(e.starts_with("could not write"), "got: {e}");
+        assert!(!checked.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The regression this helper exists for: between s268 and s270 the value
