@@ -82,8 +82,8 @@ pub fn parse_and_fingerprint_ssh_key(raw: &str) -> Result<(String, String, Strin
 }
 
 /// Push a user's `user_ssh_keys` to one specific SFTP-enabled site.
-pub async fn sync_keys_for_site(
-    state: &AppState,
+pub async fn sync_keys_for_site_db(
+    db: &sqlx::PgPool,
     user_id: Uuid,
     domain: &str,
     sftp_uid: i32,
@@ -93,7 +93,7 @@ pub async fn sync_keys_for_site(
         "SELECT public_key FROM user_ssh_keys WHERE user_id = $1 ORDER BY created_at ASC",
     )
     .bind(user_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await
     .map_err(|e| format!("DB error loading SSH keys: {e}"))?;
     let list: Vec<String> = keys.into_iter().map(|(k,)| k).collect();
@@ -106,6 +106,17 @@ pub async fn sync_keys_for_site(
         .await
         .map_err(|e| format!("Agent sync failed for {domain}: {e}"))?;
     Ok(count)
+}
+
+/// Push a user's `user_ssh_keys` to one specific SFTP-enabled site.
+pub async fn sync_keys_for_site(
+    state: &AppState,
+    user_id: Uuid,
+    domain: &str,
+    sftp_uid: i32,
+    agent: &crate::services::agent::AgentHandle,
+) -> Result<usize, String> {
+    sync_keys_for_site_db(&state.db, user_id, domain, sftp_uid, agent).await
 }
 
 /// Sync a user's SSH keys across every SFTP-enabled site they own.

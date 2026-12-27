@@ -115,9 +115,8 @@ const themes: Record<string, ITheme> = {
 };
 
 // ── Saved command snippets ──
-// Every one of these is a ROOT command against the host. A site shell is a
-// different machine as far as its occupant is concerned: it runs as www-data,
-// under `bash --restricted`, with NO_NEW_PRIVS set and a command blocklist —
+// A site shell runs inside a per-site mount/PID/IPC namespace jail under that
+// site's dedicated Linux user, with NO_NEW_PRIVS set and a command blocklist —
 // so `systemctl restart nginx` and `docker ps` are not merely unhelpful there,
 // they are refused. Offering them on a site session is a menu of failures.
 const serverSnippets = [
@@ -134,7 +133,7 @@ const serverSnippets = [
   { label: "Persistent Session (tmux)", cmd: "tmux new-session -A -s dockpanel" },
 ];
 
-// Things that actually work from inside /var/www/<domain> as www-data.
+// Things that actually work from inside /var/www/<domain> as the site's Linux user.
 const siteSnippets = [
   { label: "List Files", cmd: "ls -lah" },
   { label: "Folder Size", cmd: "du -sh ." },

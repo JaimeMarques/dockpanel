@@ -364,11 +364,20 @@ pub async fn create(
         "UPDATE sites SET status = 'error', updated_at = NOW() WHERE id = $1 RETURNING *"
     };
 
-    let updated: Site = sqlx::query_as(update_sql)
+    let mut updated: Site = sqlx::query_as(update_sql)
         .bind(staging.id)
         .fetch_one(&state.db)
         .await
         .map_err(|e| internal_error("create staging", e))?;
+
+    if updated.status == "active" {
+        match crate::routes::sites::auto_provision_site_account(&state.db, &agent, &updated).await {
+            Ok(isolated) => updated = isolated,
+            Err(e) => tracing::warn!(
+                "Could not auto-provision isolated account for staging {staging_domain}: {e}"
+            ),
+        }
+    }
 
     tracing::info!(
         "Staging created: {} → {} ({})",

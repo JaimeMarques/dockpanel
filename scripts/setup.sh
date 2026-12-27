@@ -730,16 +730,16 @@ install_dependencies() {
     # `python3-venv` (Debian family) is what lets a Python site make the venv it
     # runs from: without it `python3 -m venv` stops at "ensurepip is not
     # available". The RHEL family's python3 carries it already.
-    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3, rsync"
+    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3, bubblewrap, rsync"
     if [ "$PKG_MGR" = "apt" ]; then
         # gnupg + lsb-release only exist/matter on Debian-based
         run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release, python3-venv)" \
-            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3 rsync python3-venv
+            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3 bubblewrap rsync python3-venv
         systemctl enable --now cron >/dev/null 2>&1 || true
     else
         # RHEL-family names the ssh client package openssh-clients (plural), and cron cronie.
         run "Installing base packages (${BASE_PKGS})" \
-            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite rsync
+            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite bubblewrap rsync
         systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 

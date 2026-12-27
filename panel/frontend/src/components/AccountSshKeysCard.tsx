@@ -99,8 +99,8 @@ export function AccountSshKeysCard() {
       await api.post(`/sites/${site.site_id}/ssh-shell`, { enabled: next });
       setMessage(
         next
-          ? `Restricted SSH shell enabled for ${site.domain}.`
-          : `Restricted SSH shell disabled for ${site.domain} (SFTP-only chroot restored).`
+          ? `Jailed SSH shell enabled for ${site.domain} (key-only, bwrap namespace jail).`
+          : `Jailed SSH shell disabled for ${site.domain} (SFTP-only chroot restored).`
       );
       await load();
     } catch (err) {
@@ -219,7 +219,7 @@ export function AccountSshKeysCard() {
         {sites.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-dark-600">
             <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-wider">
-              Site SFTP &amp; Restricted SSH Access
+              Site SFTP &amp; Jailed SSH Access
             </h3>
             <div className="space-y-2">
               {sites.map((s) => {
@@ -241,7 +241,7 @@ export function AccountSshKeysCard() {
                         </Link>
                         {s.sftp_enabled ? (
                           <span className="px-1.5 py-0.5 rounded bg-rust-500/15 text-rust-400 text-[10px] font-mono">
-                            {s.ssh_shell_enabled ? "SFTP + Restricted SSH" : "SFTP Chroot"}
+                            {s.ssh_shell_enabled ? "SFTP + Jailed SSH" : "SFTP Chroot"}
                           </span>
                         ) : (
                           <span className="px-1.5 py-0.5 rounded bg-dark-700 text-dark-400 text-[10px] font-mono">
@@ -272,7 +272,7 @@ export function AccountSshKeysCard() {
                             ? "Updating..."
                             : s.ssh_shell_enabled
                             ? "Revert to SFTP-only"
-                            : "Enable Restricted SSH"}
+                            : "Enable Jailed SSH"}
                         </button>
                       ) : (
                         <Link

@@ -385,6 +385,17 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
     fi
 fi
 
+# ── Make sure bubblewrap exists (per-site SSH sessions run inside a bwrap jail) ──
+if ! command -v bwrap >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y bubblewrap >/dev/null 2>&1 && log "Installed bubblewrap (jailed per-site SSH requires it)" || warn "Could not install bubblewrap: jailed per-site SSH sessions require it"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y bubblewrap >/dev/null 2>&1 && log "Installed bubblewrap (jailed per-site SSH requires it)" || warn "Could not install bubblewrap: jailed per-site SSH sessions require it"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y bubblewrap >/dev/null 2>&1 && log "Installed bubblewrap (jailed per-site SSH requires it)" || warn "Could not install bubblewrap: jailed per-site SSH sessions require it"
+    fi
+fi
+
 # ── Harden a legacy inline backup cron ────────────────────────────────────
 # Installs predating v2.88.0 carry the daily dump as an INLINE crontab command
 # whose bare `>` creates the file 0666 & ~umask — so the whole panel database,

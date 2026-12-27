@@ -44,6 +44,7 @@ interface Site {
   bot_protection: string;
   sftp_enabled: boolean;
   sftp_uid: number | null;
+  ssh_shell_enabled?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -256,6 +257,7 @@ export default function SiteDetail() {
   const [redisMsg, setRedisMsg] = useState("");
   const [sftpToggling, setSftpToggling] = useState(false);
   const [sftpResetting, setSftpResetting] = useState(false);
+  const [sshShellToggling, setSshShellToggling] = useState(false);
   const [sftpMsg, setSftpMsg] = useState("");
   const [sftpPassword, setSftpPassword] = useState<string | null>(null);
   const [copied, setCopied] = useState("");
@@ -1928,6 +1930,44 @@ export default function SiteDetail() {
                 >
                   {sftpResetting ? "Resetting..." : "Reset Password"}
                 </button>
+              )}
+              {site.sftp_enabled && (
+                <button
+                  disabled={sshShellToggling}
+                  onClick={async () => {
+                    setSshShellToggling(true);
+                    setSftpMsg("");
+                    try {
+                      const next = !site.ssh_shell_enabled;
+                      await api.post(`/sites/${id}/ssh-shell`, { enabled: next });
+                      setSite(s => s ? { ...s, ssh_shell_enabled: next } : s);
+                      setSftpMsg(
+                        next
+                          ? "Jailed SSH shell enabled (key-only)"
+                          : "Jailed SSH shell disabled (SFTP-only)"
+                      );
+                    } catch (e) {
+                      setSftpMsg(e instanceof Error ? e.message : "SSH toggle failed");
+                    } finally {
+                      setSshShellToggling(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 disabled:opacity-50 transition-colors"
+                >
+                  {sshShellToggling
+                    ? "..."
+                    : site.ssh_shell_enabled
+                    ? "Disable Jailed SSH"
+                    : "Enable Jailed SSH (Key-Only)"}
+                </button>
+              )}
+              {site.sftp_enabled && (
+                <Link
+                  to="/account"
+                  className="px-3 py-2 text-xs text-accent-400 hover:text-accent-300 transition-colors"
+                >
+                  Manage SSH Keys
+                </Link>
               )}
               {sftpMsg && (
                 <span className={`text-xs ${sftpMsg.includes("failed") || sftpMsg.includes("Failed") ? "text-danger-400" : "text-rust-400"}`}>

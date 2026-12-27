@@ -71,6 +71,9 @@ async fn main() {
     if argv.first().is_some_and(|a| a == services::env_exec::FLAG) {
         std::process::exit(services::env_exec::run(&argv[1..]));
     }
+    if argv.first().is_some_and(|a| a == services::site_jail::SSH_JAIL_FLAG) {
+        std::process::exit(services::site_jail::run_ssh_jail(&argv[1..]));
+    }
     // An unrecognised option must be an ERROR, not a daemon. Every version
     // before this one ignored its arguments entirely and went straight to
     // binding the agent socket, so `dockpanel-agent --anything` silently

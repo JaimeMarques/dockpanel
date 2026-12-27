@@ -228,15 +228,33 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
     //
     // An SFTP site belongs to its own account: as the web user the shell could
     // read the tree and change nothing in it.
-    let drop_to: Option<(std::ffi::CString, u32, u32, libc::mode_t)> = match site_domain {
+    let drop_to: Option<(
+        std::ffi::CString,
+        u32,
+        u32,
+        libc::mode_t,
+        crate::services::site_jail::TerminalJailPlan,
+    )> = match site_domain {
         Some(domain) => {
             let user = crate::services::site_user::of(domain)
                 .ok_or("cannot open a site shell: no user for this site")?;
+            if !user.dedicated {
+                return Err(
+                    "cannot open a site shell: site does not have an isolated Linux user".into(),
+                );
+            }
+            let jail_plan = crate::services::site_jail::prepare_terminal_jail(
+                domain,
+                &user.name,
+                &user.group,
+                user.uid,
+                user.gid,
+            )?;
             // nginx reads an SFTP site's files as "other", as it does uploads.
-            let umask = if user.dedicated { 0o022 } else { 0o077 };
+            let umask = 0o022;
             let name = std::ffi::CString::new(user.name)
                 .map_err(|_| "site user name".to_string())?;
-            Some((name, user.uid, user.gid, umask))
+            Some((name, user.uid, user.gid, umask, jail_plan))
         }
         None => None,
     };
@@ -320,8 +338,12 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
             let cwd_cstr = std::ffi::CString::new(cwd).unwrap();
             libc::chdir(cwd_cstr.as_ptr());
 
-            // Drop privileges for site terminals (run as the site's user instead of root)
-            if let Some((site_name, uid, gid, umask)) = drop_to.as_ref() {
+            // Drop privileges for site terminals (run inside namespace jail as the site's user)
+            if let Some((site_name, uid, gid, umask, jail_plan)) = drop_to.as_ref() {
+                if let Err(msg) = crate::services::site_jail::enter_terminal_jail(jail_plan) {
+                    libc::write(2, msg.as_ptr() as *const _, msg.len());
+                    libc::_exit(1);
+                }
                 let (uid, gid) = (*uid, *gid);
                 let username = site_name.as_ptr();
                 {
@@ -358,6 +380,8 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
                     // (blocks setuid binaries like su, sudo, pkexec, etc.)
                     libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 
+                    libc::chdir(cwd_cstr.as_ptr());
+
                     // Set HOME to site directory. `setenv`, not `putenv` — see
                     // the note above `TERM`; these three are the variables the
                     // use-after-free destroyed.
@@ -373,7 +397,6 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
                     let v_path = std::ffi::CString::new("/usr/local/bin:/usr/bin:/bin").unwrap();
                     libc::setenv(k_path.as_ptr(), v_path.as_ptr(), 1);
 
-                    // For the shared web user, created files aren't world-readable
                     libc::umask(*umask);
                 }
             } else {
@@ -385,29 +408,18 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
 
             // Exec shell
             if site_domain.is_some() {
-                // Site terminal: use bash --restricted (rbash) to prevent:
-                //   - changing directory with cd
-                //   - setting/unsetting PATH
-                //   - specifying commands with /
-                //   - redirecting output
-                let bash_path = std::ffi::CString::new("/bin/bash").unwrap();
+                // Site terminal runs inside an isolated mount/PID/IPC namespace jail
+                // as the site's dedicated Linux account with PR_SET_NO_NEW_PRIVS.
+                let shell_path = if std::path::Path::new("/bin/bash").exists() {
+                    std::ffi::CString::new("/bin/bash").unwrap()
+                } else {
+                    std::ffi::CString::new("/bin/sh").unwrap()
+                };
+                let login_arg = std::ffi::CString::new("--login").unwrap();
+                let args = [shell_path.as_ptr(), login_arg.as_ptr(), std::ptr::null()];
+                libc::execv(shell_path.as_ptr(), args.as_ptr());
+
                 let sh_path = std::ffi::CString::new("/bin/sh").unwrap();
-                let restricted_arg = std::ffi::CString::new("--restricted").unwrap();
-                let norc_arg = std::ffi::CString::new("--norc").unwrap();
-                let noprofile_arg = std::ffi::CString::new("--noprofile").unwrap();
-
-                // Try restricted bash (--norc/--noprofile prevents .bashrc from
-                // overriding the restricted mode)
-                let args = [
-                    bash_path.as_ptr(),
-                    restricted_arg.as_ptr(),
-                    norc_arg.as_ptr(),
-                    noprofile_arg.as_ptr(),
-                    std::ptr::null(),
-                ];
-                libc::execv(bash_path.as_ptr(), args.as_ptr());
-
-                // Fallback: plain sh
                 let args = [sh_path.as_ptr(), std::ptr::null()];
                 libc::execv(sh_path.as_ptr(), args.as_ptr());
             } else {

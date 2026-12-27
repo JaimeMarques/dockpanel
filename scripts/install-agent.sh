@@ -174,9 +174,9 @@ fi
 # through this script never got it, so the same destination worked from one box
 # and failed from another with no difference the operator could see. Issue #93.
 if [ "$PKG_MGR" = "apt" ]; then
-    pkg_install curl openssl sshpass sqlite3
+    pkg_install curl openssl sshpass sqlite3 bubblewrap
 else
-    pkg_install curl openssl sshpass sqlite
+    pkg_install curl openssl sshpass sqlite bubblewrap
 fi
 
 # Create directories
