@@ -1157,7 +1157,7 @@ pub async fn set_shell_access(domain: &str, uid: i32, enabled: bool) -> Result<(
     let username = sftp_username(uid);
     if enabled {
         let _ = safe_command_unsandboxed("groupadd", &[])
-            .args([SSH_SHELL_GROUP])
+            .args(["-r", SSH_SHELL_GROUP])
             .output()
             .await;
         let out = safe_command_unsandboxed("usermod", &[])

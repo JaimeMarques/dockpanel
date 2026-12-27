@@ -100,6 +100,8 @@ must_contain "$SFTP_FLAT" 'KbdInteractiveAuthenticationno' \
   "Match Group dockpanel_ssh_sites disables keyboard-interactive auth"
 must_contain "$SFTP_FLAT" 'ForceCommand/usr/local/bin/dockpanel-agent--ssh-jail' \
   "Match Group dockpanel_ssh_sites forces dockpanel-agent --ssh-jail"
+must_contain "$SFTP_FLAT" '.args(["-r",SSH_SHELL_GROUP])' \
+  "dockpanel_ssh_sites is created as a system group (-r) so it never takes the next site GID"
 must_not_contain "$SFTP_FLAT" '"/bin/rbash"' \
   "set_shell_access never configures /bin/rbash (breaks ForceCommand)"
 must_contain "$MAIN_FLAT" 'services::site_jail::SSH_JAIL_FLAG' \

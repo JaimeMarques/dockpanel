@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 935 HTTP routes. 144 app templates. 5612 regression assertions. ~57MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 935 HTTP routes. 144 app templates. 5613 regression assertions. ~57MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
