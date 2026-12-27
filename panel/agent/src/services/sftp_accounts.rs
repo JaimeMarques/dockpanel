@@ -30,8 +30,10 @@ pub const SFTP_GROUP: &str = "sftp_sites";
 pub const SSH_SHELL_GROUP: &str = "dockpanel_ssh_sites";
 
 /// Root-owned directory holding per-SFTP-user `authorized_keys` files outside
-/// the writable webroot so site code cannot tamper with SSH keys.
-pub const SFTP_KEYS_DIR: &str = "/etc/dockpanel/sftp-keys";
+/// both the writable webroot and `/etc/dockpanel` (which mail setups chmod to
+/// `0710 root:opendkim`, blocking `sshd`'s unprivileged key traversal).
+pub const SFTP_KEYS_DIR: &str = "/etc/ssh/dockpanel-keys";
+const LEGACY_SFTP_KEYS_DIR: &str = "/etc/dockpanel/sftp-keys";
 
 const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/99-dockpanel-sftp.conf";
 
@@ -390,12 +392,20 @@ pub async fn heal_web_owned_files() {
         let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
             continue;
         };
+        let any_pool_for_domain = layouts
+            .iter()
+            .any(|layout| std::path::Path::new(&layout.config_path(domain)).exists());
         let has_own_pool = layouts.iter().any(|layout| {
             std::fs::read_to_string(layout.config_path(domain))
                 .is_ok_and(|p| pool_runs_as(&p, &user.name))
         });
+        let should_heal = if any_pool_for_domain {
+            has_own_pool
+        } else {
+            true
+        };
         let site_dir = format!("/var/www/{domain}");
-        if !has_own_pool || !std::path::Path::new(&site_dir).is_dir() {
+        if !should_heal || !std::path::Path::new(&site_dir).is_dir() {
             continue;
         }
         let out = safe_command("chown")
@@ -410,6 +420,9 @@ pub async fn heal_web_owned_files() {
                 String::from_utf8_lossy(&o.stderr).trim()
             ),
             Err(e) => tracing::warn!("Could not run chown for {domain}: {e}"),
+        }
+        if let Err(e) = tighten_site_boundary(&site_dir, &user.name).await {
+            tracing::warn!("Could not tighten isolation boundary for {domain}: {e}");
         }
     }
 }
@@ -568,6 +581,7 @@ async fn provision_tree(
     // those the moment `sftp_enabled` flips true).
     *handed = true;
     hand_site(site_dir, username, groupname).await?;
+    tighten_site_boundary(site_dir, username).await?;
 
     // 6. Owner marker — written last, only once every step above has actually
     // succeeded, so a marker on disk is never a promise this function did not
@@ -642,6 +656,59 @@ async fn hand_site(site_dir: &str, user: &str, group: &str) -> Result<(), String
     Ok(())
 }
 
+/// Lock an isolated site root to `{username}:{web_group}` (`0750`) so nginx
+/// retains traversal for static assets and sockets while every other tenant
+/// user gets `EACCES`, and tighten regular `.env` files to `0600`.
+/// Flat Git-deploy roots with a root-owned `.git` keep their root owner.
+async fn tighten_site_boundary(site_dir: &str, username: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let site_path = std::path::Path::new(site_dir);
+    let root_repo = std::fs::symlink_metadata(site_path.join(".git"))
+        .is_ok_and(|m| m.is_dir() && m.uid() == 0);
+    if !root_repo {
+        let web_group = crate::services::host_env::php_site_owner().1;
+        let owner = format!("{username}:{web_group}");
+        let out = safe_command_unsandboxed("chown", &[])
+            .args([&owner, site_dir])
+            .output()
+            .await
+            .map_err(|e| format!("chown {owner} {site_dir} failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "chown {owner} {site_dir} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let out = safe_command_unsandboxed("chmod", &[])
+            .args(["0750", site_dir])
+            .output()
+            .await
+            .map_err(|e| format!("chmod 0750 {site_dir} failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "chmod 0750 {site_dir} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    for env_path in [format!("{site_dir}/.env"), format!("{site_dir}/shared/.env")] {
+        if std::fs::symlink_metadata(&env_path).is_ok_and(|m| m.file_type().is_file()) {
+            let out = safe_command_unsandboxed("chmod", &[])
+                .args(["0600", &env_path])
+                .output()
+                .await
+                .map_err(|e| format!("chmod 0600 {env_path} failed to run: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "chmod 0600 {env_path} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pool_runs_as(pool: &str, username: &str) -> bool {
     pool.lines()
         .filter_map(|line| line.split_once('='))
@@ -700,6 +767,10 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         if let Err(e) = hand_site(&site_dir, u, g).await {
             tracing::warn!("{e}");
         }
+        let _ = safe_command_unsandboxed("chmod", &[])
+            .args(["0755", &site_dir])
+            .output()
+            .await;
     }
 
     // 2.5. The app service and workers back to the web user BEFORE the account goes: the
@@ -783,6 +854,7 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
     account_removal_verdict("groupdel", &groupname, &out)?;
     let _ = std::fs::remove_file(owner_marker_path(uid));
     let _ = std::fs::remove_file(format!("{SFTP_KEYS_DIR}/{username}"));
+    let _ = std::fs::remove_file(format!("{LEGACY_SFTP_KEYS_DIR}/{username}"));
     fpm_pools::remove_state_dirs(&username).await;
 
     if last_sftp_site {
@@ -875,7 +947,7 @@ pub fn sanitize_ssh_public_key(raw: &str) -> Result<String, String> {
 }
 
 /// Sync an account's authorized SSH public keys onto an SFTP site's root-owned
-/// `authorized_keys` file under `/etc/dockpanel/sftp-keys/sftp{uid}`.
+/// `authorized_keys` file under `/etc/ssh/dockpanel-keys/sftp{uid}`.
 pub async fn sync_authorized_keys(uid: i32, keys: &[String]) -> Result<usize, String> {
     let username = sftp_username(uid);
     let mut clean_lines = Vec::with_capacity(keys.len());
@@ -890,7 +962,7 @@ pub async fn sync_authorized_keys(uid: i32, keys: &[String]) -> Result<usize, St
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(SFTP_KEYS_DIR, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(SFTP_KEYS_DIR, std::fs::Permissions::from_mode(0o711));
     }
     let target = format!("{SFTP_KEYS_DIR}/{username}");
     let body = if clean_lines.is_empty() {
@@ -904,13 +976,17 @@ pub async fn sync_authorized_keys(uid: i32, keys: &[String]) -> Result<usize, St
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644));
     }
+    let _ = std::fs::remove_file(format!("{LEGACY_SFTP_KEYS_DIR}/{username}"));
     ensure_sshd_dropin().await?;
     Ok(clean_lines.len())
 }
 
-/// Toggle restricted SSH shell access for an SFTP-enabled site.
+/// Toggle jailed SSH shell access for an SFTP-enabled site.
 /// When enabled, moves the user from `sftp_sites` (SFTP-only chroot) to
-/// `dockpanel_ssh_sites` (no port/X11/agent forwarding, restricted shell).
+/// `dockpanel_ssh_sites` (key-only auth, `ForceCommand dockpanel-agent --ssh-jail`
+/// running inside a bubblewrap namespace jail).
+/// Uses `/bin/sh` as the login shell (never `/bin/rbash`, which rejects `/`
+/// in OpenSSH's `<shell> -c <ForceCommand>` invocation).
 /// When disabled, restores `sftp_sites` + `/usr/sbin/nologin`.
 pub async fn set_shell_access(domain: &str, uid: i32, enabled: bool) -> Result<(), String> {
     if !crate::services::ownership::sftp_user(uid, domain).may_delete() {
@@ -922,13 +998,8 @@ pub async fn set_shell_access(domain: &str, uid: i32, enabled: bool) -> Result<(
             .args([SSH_SHELL_GROUP])
             .output()
             .await;
-        let shell = if std::path::Path::new("/bin/rbash").exists() {
-            "/bin/rbash"
-        } else {
-            "/bin/bash"
-        };
         let out = safe_command_unsandboxed("usermod", &[])
-            .args(["-G", SSH_SHELL_GROUP, "-s", shell, &username])
+            .args(["-G", SSH_SHELL_GROUP, "-s", "/bin/sh", &username])
             .output()
             .await
             .map_err(|e| format!("usermod failed to run: {e}"))?;
@@ -974,6 +1045,9 @@ async fn ensure_sshd_dropin() -> Result<(), String> {
          \n\
          Match Group {SSH_SHELL_GROUP}\n\
          \tAuthorizedKeysFile {SFTP_KEYS_DIR}/%u\n\
+         \tPasswordAuthentication no\n\
+         \tKbdInteractiveAuthentication no\n\
+         \tForceCommand /usr/local/bin/dockpanel-agent --ssh-jail\n\
          \tAllowTcpForwarding no\n\
          \tX11Forwarding no\n\
          \tAllowAgentForwarding no\n\

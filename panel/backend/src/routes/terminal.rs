@@ -183,8 +183,11 @@ pub async fn ws_token(
             .parse()
             .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid site_id"))?;
 
-        let row: Option<(String,)> =
-            sqlx::query_as(&format!("SELECT s.domain FROM sites s WHERE {}", crate::helpers::SITE_CALLER_PREDICATE))
+        let row: Option<(String, bool, Option<i32>)> =
+            sqlx::query_as(&format!(
+                "SELECT s.domain, s.sftp_enabled, s.sftp_uid FROM sites s WHERE {}",
+                crate::helpers::SITE_CALLER_PREDICATE
+            ))
                 .bind(site_id)
                 .bind(claims.sub)
                 .fetch_optional(&state.db)
@@ -192,7 +195,15 @@ pub async fn ws_token(
                 .map_err(|e| internal_error("ws token", e))?;
 
         match row {
-            Some((d,)) => Some(d),
+            Some((d, true, Some(_))) => Some(d),
+            Some((d, _, _)) => {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    &format!(
+                        "Enable isolated SFTP/SSH access on {d} (Sites → {d} → SFTP Access) before opening a site terminal, so the shell runs under its own Linux user."
+                    ),
+                ));
+            }
             None => return Err(err(StatusCode::FORBIDDEN, "Site not found or not owned by you")),
         }
     } else {

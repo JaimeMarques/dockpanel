@@ -427,13 +427,41 @@ fn owned_units_for_worker(domain: &str, worker_id: &str) -> Vec<OwnedWorkerUnit>
         .collect()
 }
 
+fn worker_socket_relpath(unit: &str) -> Option<&str> {
+    unit.lines()
+        .find_map(|line| line.strip_prefix("# DockPanel-Worker-Socket:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn with_run_user(unit: &str, user: &str, group: &str) -> Option<String> {
+    with_run_user_for_web(unit, user, group, crate::safe_cmd::web_user_name())
+}
+
+fn with_run_user_for_web(unit: &str, user: &str, group: &str, web_user: &str) -> Option<String> {
+    let has_socket = worker_socket_relpath(unit).is_some();
+    let want_umask = if has_socket {
+        Some(if user == web_user {
+            "UMask=0077"
+        } else {
+            "UMask=0007"
+        })
+    } else {
+        None
+    };
+    let mut saw_umask = false;
     let mut changed = false;
-    let mut out = String::with_capacity(unit.len());
+    let mut out = String::with_capacity(unit.len() + 16);
     for line in unit.lines() {
         let want = match line.split_once('=') {
             Some(("User", v)) if v != user => Some(format!("User={user}")),
             Some(("Group", v)) if v != group => Some(format!("Group={group}")),
+            Some(("UMask", v)) if want_umask.is_some() => {
+                saw_umask = true;
+                let target = want_umask.unwrap();
+                let target_val = target.split_once('=').unwrap().1;
+                (v != target_val).then(|| target.to_string())
+            }
             _ => None,
         };
         match want {
@@ -444,8 +472,72 @@ fn with_run_user(unit: &str, user: &str, group: &str) -> Option<String> {
             None => out.push_str(line),
         }
         out.push('\n');
+        if !saw_umask
+            && let Some(target) = want_umask
+            && line.starts_with("Group=")
+            && !unit.lines().any(|l| l.starts_with("UMask="))
+        {
+            changed = true;
+            saw_umask = true;
+            out.push_str(target);
+            out.push('\n');
+        }
     }
     changed.then_some(out)
+}
+
+fn prepare_socket_parent(
+    site_dir: &str,
+    raw_sock: &str,
+    run_user: &str,
+    run_group: &str,
+    web_user: &str,
+    unlink_stale: bool,
+) -> Result<(), String> {
+    let rel_sock = validate_socket_relpath(raw_sock)?;
+    let site_pin = crate::services::files::PinnedDir::open(Path::new(site_dir))
+        .map_err(|e| format!("Failed to open site dir {site_dir}: {e}"))?;
+    let (parent_pin, leaf) = site_pin
+        .parent_of(&rel_sock, true)
+        .map_err(|e| format!("Failed to prepare socket dir for {rel_sock}: {e}"))?;
+    let (owner, mode) = if run_user == web_user {
+        (format!("{run_user}:{run_group}"), 0o700)
+    } else {
+        // Isolated SFTP site user: give nginx's group setgid traversal
+        // so newly bound sockets inherit the web group with 0660.
+        (format!("{run_user}:{web_user}"), 0o2750)
+    };
+    let parent_proc = parent_pin.proc_path();
+    let chown_out = safe_command_sync("chown")
+        .args([owner.as_str(), parent_proc.to_string_lossy().as_ref()])
+        .output()
+        .map_err(|e| format!("Failed to chown socket dir for {rel_sock}: {e}"))?;
+    if !chown_out.status.success() {
+        return Err(format!(
+            "Failed to chown socket dir for {rel_sock}: {}",
+            String::from_utf8_lossy(&chown_out.stderr).trim()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&parent_proc, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("Failed to chmod socket dir for {rel_sock}: {e}"))?;
+    }
+    if unlink_stale {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(entry) = parent_pin.entry(&leaf)
+                && std::fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_socket())
+            {
+                let _ = parent_pin.remove(&leaf);
+            }
+        }
+    }
+    drop(parent_pin);
+    drop(site_pin);
+    Ok(())
 }
 
 fn with_enabled_header(unit: &str, enabled: bool) -> Option<String> {
@@ -596,38 +688,7 @@ pub async fn sync_worker(spec: &WorkerSpec) -> Result<WorkerRuntimeStatus, Strin
     if let Some(ref raw_sock) = spec.socket_path
         && !raw_sock.trim().is_empty()
     {
-        let rel_sock = validate_socket_relpath(raw_sock)?;
-        let site_pin = crate::services::files::PinnedDir::open(Path::new(&site_dir))
-            .map_err(|e| format!("Failed to open site dir {site_dir}: {e}"))?;
-        let (parent_pin, _leaf) = site_pin
-            .parent_of(&rel_sock, true)
-            .map_err(|e| format!("Failed to prepare socket dir for {rel_sock}: {e}"))?;
-        let (owner, mode) = if run_user == web_user {
-            (format!("{run_user}:{run_group}"), 0o700)
-        } else {
-            // Isolated SFTP site user: give nginx's group setgid traversal
-            // so newly bound sockets inherit the web group with 0660.
-            (format!("{run_user}:{web_user}"), 0o2750)
-        };
-        let parent_proc = parent_pin.proc_path();
-        let chown_out = safe_command_sync("chown")
-            .args([owner.as_str(), parent_proc.to_string_lossy().as_ref()])
-            .output()
-            .map_err(|e| format!("Failed to chown socket dir for {rel_sock}: {e}"))?;
-        if !chown_out.status.success() {
-            return Err(format!(
-                "Failed to chown socket dir for {rel_sock}: {}",
-                String::from_utf8_lossy(&chown_out.stderr).trim()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&parent_proc, std::fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("Failed to chmod socket dir for {rel_sock}: {e}"))?;
-        }
-        drop(parent_pin);
-        drop(site_pin);
+        prepare_socket_parent(&site_dir, raw_sock, &run_user, &run_group, web_user, false)?;
     }
 
     systemctl_sync(&["daemon-reload"])?;
@@ -1058,20 +1119,40 @@ pub fn remove_all_workers(domain: &str) -> Result<usize, String> {
 /// Move every worker of `domain` to `user:group` when SFTP ownership changes.
 pub fn set_run_user(domain: &str, user: &str, group: &str) -> Result<usize, String> {
     let units = owned_units_for_domain(domain);
+    let site_dir = format!("/var/www/{domain}");
+    let web_user = crate::safe_cmd::web_user_name();
     let mut changed = Vec::new();
     for u in &units {
         let content = std::fs::read_to_string(&u.path).map_err(|e| format!("{}: {e}", u.path))?;
         if let Some(updated) = with_run_user(&content, user, group) {
+            let sock = worker_socket_relpath(&content).map(str::to_string);
+            let was_active = if sock.is_some() {
+                safe_command_sync("systemctl")
+                    .args(["is-active", "--quiet", &u.unit])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            } else {
+                false
+            };
             std::fs::write(&u.path, updated).map_err(|e| format!("{}: {e}", u.path))?;
-            changed.push(u.unit.clone());
+            if let Some(ref rel_sock) = sock {
+                let _ = safe_command_sync("systemctl").args(["stop", &u.unit]).output();
+                prepare_socket_parent(&site_dir, rel_sock, user, group, web_user, true)?;
+            }
+            changed.push((u.unit.clone(), sock.is_some() && was_active));
         }
     }
     if changed.is_empty() {
         return Ok(0);
     }
     systemctl_sync(&["daemon-reload"])?;
-    for unit in &changed {
-        systemctl_sync(&["try-restart", unit])?;
+    for (unit, restart_stopped) in &changed {
+        let verb = if *restart_stopped {
+            "restart"
+        } else {
+            "try-restart"
+        };
+        systemctl_sync(&[verb, unit])?;
     }
     tracing::info!("Moved {} worker unit(s) for {domain} to {user}:{group}", changed.len());
     Ok(changed.len())
@@ -1196,6 +1277,16 @@ mod tests {
         // Dedicated SFTP site user uses UMask=0007 so nginx group can connect via 02750 socket dir.
         let isolated = render_worker_unit(&spec, 0, "sftp30001", "sftpg30001", "/var/www/old.example.test/current", &exec);
         assert!(isolated.contains("UMask=0007\n"));
+
+        // Moving between shared and dedicated flips UMask in both directions.
+        let to_isolated = with_run_user_for_web(&unit, "sftp30001", "sftpg30001", web).unwrap();
+        assert!(to_isolated.contains("User=sftp30001\n"));
+        assert!(to_isolated.contains("Group=sftpg30001\n"));
+        assert!(to_isolated.contains("UMask=0007\n"));
+        let back_to_web = with_run_user_for_web(&to_isolated, web, web, web).unwrap();
+        assert!(back_to_web.contains(&format!("User={web}\n")));
+        assert!(back_to_web.contains("UMask=0077\n"));
+        assert_eq!(with_run_user_for_web(&to_isolated, "sftp30001", "sftpg30001", web), None);
     }
 
     #[test]

@@ -851,6 +851,22 @@ pub async fn import(
                 continue;
             }
 
+            if let Ok(Some(site_row)) =
+                sqlx::query_as::<_, crate::models::Site>("SELECT * FROM sites WHERE id = $1")
+                    .bind(site_id)
+                    .fetch_optional(&db)
+                    .await
+                && needs_config.is_none()
+            {
+                if let Err(e) =
+                    crate::routes::sites::auto_provision_site_account(&db, &agent, &site_row).await
+                {
+                    tracing::warn!(
+                        "Could not auto-provision isolated account for migrated site {domain}: {e}"
+                    );
+                }
+            }
+
             let done_message = match &needs_config {
                 Some(reason) => format!("Imported — needs configuration: {reason}"),
                 None => "Imported".to_string(),

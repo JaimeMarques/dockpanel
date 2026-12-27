@@ -567,11 +567,19 @@ pub async fn create(
                 .await
                 .map_err(|e| internal_error("create sites", e))?;
 
-            let updated: Site = sqlx::query_as("SELECT * FROM sites WHERE id = $1")
+            let mut updated: Site = sqlx::query_as("SELECT * FROM sites WHERE id = $1")
                 .bind(site.id)
                 .fetch_one(&state.db)
                 .await
                 .map_err(|e| internal_error("create sites", e))?;
+
+            match auto_provision_site_account(&state.db, &agent, &updated).await {
+                Ok(isolated) => updated = isolated,
+                Err(e) => tracing::warn!(
+                    "Could not auto-provision isolated account for {}: {e}",
+                    updated.domain
+                ),
+            }
 
             if let Some(port) = effective_proxy_port {
                 block_app_port(&agent, port, &body.domain).await;
@@ -3620,6 +3628,16 @@ pub async fn clone_site(
     agent.put(&format!("/nginx/sites/{target_domain}?new_site=true"), nginx_body).await
         .map_err(|e| agent_error("Nginx config", e))?;
 
+    let new_site = match auto_provision_site_account(&state.db, &agent, &new_site).await {
+        Ok(isolated) => isolated,
+        Err(e) => {
+            tracing::warn!(
+                "Could not auto-provision isolated account for cloned site {target_domain}: {e}"
+            );
+            new_site
+        }
+    };
+
     activity::log_activity(&state.db, claims.sub, &claims.email, "site.clone",
         Some("site"), Some(target_domain), Some(&source.domain), None, claims.key_id).await;
 
@@ -4513,6 +4531,17 @@ async fn undo_sftp_enable(
     gid: i32,
     pool_touched: bool,
 ) {
+    undo_sftp_enable_db(&state.db, agent, site, uid, gid, pool_touched).await;
+}
+
+async fn undo_sftp_enable_db(
+    db: &sqlx::PgPool,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+    uid: i32,
+    gid: i32,
+    pool_touched: bool,
+) {
     if pool_touched
         && let Err(e) = agent.put(
             &format!("/nginx/sites/{}", site.domain),
@@ -4525,7 +4554,7 @@ async fn undo_sftp_enable(
         "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
     )
     .bind(site.id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
     if let Err(e) = agent.post(
@@ -4536,11 +4565,77 @@ async fn undo_sftp_enable(
     }
     if let Err(e) = sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
         .bind(site.id)
-        .execute(&state.db)
+        .execute(db)
         .await
     {
         tracing::warn!("SFTP enable undo: db reset for {} failed: {e}", site.domain);
     }
+}
+
+/// Provision a dedicated per-site Linux account, rebuild the vhost/pool so it
+/// runs as that account, and sync the owner's SSH keys. No-op if already isolated.
+pub async fn auto_provision_site_account(
+    db: &sqlx::PgPool,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) -> Result<Site, String> {
+    if site.sftp_enabled {
+        return Ok(site.clone());
+    }
+    let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("allocate sftp uid: {e}"))?;
+    let (uid, gid) = (allocated, allocated);
+
+    agent
+        .post(
+            &format!("/sftp/sites/{}/enable", site.domain),
+            Some(serde_json::json!({ "uid": uid, "gid": gid })),
+        )
+        .await
+        .map_err(|e| format!("SFTP enable: {e}"))?;
+
+    if let Err(e) = sqlx::query(
+        "UPDATE sites SET sftp_enabled = true, sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3",
+    )
+    .bind(uid)
+    .bind(gid)
+    .bind(site.id)
+    .execute(db)
+    .await
+    {
+        undo_sftp_enable_db(db, agent, site, uid, gid, false).await;
+        return Err(format!("save isolated account: {e}"));
+    }
+
+    let mut updated_site = site.clone();
+    updated_site.sftp_enabled = true;
+    updated_site.sftp_uid = Some(uid);
+    updated_site.sftp_gid = Some(gid);
+    if let Err(e) = agent
+        .put(
+            &format!("/nginx/sites/{}", site.domain),
+            build_nginx_body(&updated_site),
+        )
+        .await
+    {
+        undo_sftp_enable_db(db, agent, site, uid, gid, true).await;
+        return Err(format!("rebuild vhost for isolated account: {e}"));
+    }
+    resync_site_crons(db, agent, site.id, &site.domain).await;
+    if let Err(e) = crate::routes::account_ssh_keys::sync_keys_for_site_db(
+        db,
+        site.user_id,
+        &site.domain,
+        uid,
+        agent,
+    )
+    .await
+    {
+        tracing::warn!("Could not sync account SSH keys for {}: {e}", site.domain);
+    }
+    Ok(updated_site)
 }
 
 /// POST /api/sites/{id}/sftp/enable — Provision a per-site SFTP account.
@@ -4697,7 +4792,7 @@ pub async fn disable_sftp(
         Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0 })),
     ).await.map_err(|e| agent_error("SFTP disable", e))?;
 
-    sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
+    sqlx::query("UPDATE sites SET sftp_enabled = false, ssh_shell_enabled = false, updated_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
