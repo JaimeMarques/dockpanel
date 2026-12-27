@@ -183,9 +183,9 @@ pub async fn ws_token(
             .parse()
             .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid site_id"))?;
 
-        let row: Option<(String, bool, Option<i32>)> =
+        let row: Option<(String, Option<i32>)> =
             sqlx::query_as(&format!(
-                "SELECT s.domain, s.sftp_enabled, s.sftp_uid FROM sites s WHERE {}",
+                "SELECT s.domain, s.sftp_uid FROM sites s WHERE {}",
                 crate::helpers::SITE_CALLER_PREDICATE
             ))
                 .bind(site_id)
@@ -195,12 +195,12 @@ pub async fn ws_token(
                 .map_err(|e| internal_error("ws token", e))?;
 
         match row {
-            Some((d, true, Some(_))) => Some(d),
-            Some((d, _, _)) => {
+            Some((d, Some(_))) => Some(d),
+            Some((d, None)) => {
                 return Err(err(
                     StatusCode::FORBIDDEN,
                     &format!(
-                        "Enable isolated SFTP/SSH access on {d} (Sites → {d} → SFTP Access) before opening a site terminal, so the shell runs under its own Linux user."
+                        "Isolate {d} first (Sites → {d} → Site Isolation) before opening a site terminal, so the shell runs under its own Linux user."
                     ),
                 ));
             }

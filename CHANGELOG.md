@@ -28,6 +28,184 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Route a URL prefix to a Unix socket or loopback port with per-route WebSocket, buffering, logging and cache controls. Preserve route, redirect and authentication includes when regenerating nginx configuration. Configure frame policy and exact, prefix or domain redirects per site.
 - Install host MySQL packages or register a local MySQL server as an application database source, and offer it directly in **Create Database** (`MySQL (Native)`) for both administrators and non-admin site owners on that server. Use installed MySQL clients where available. DockPanel itself still uses PostgreSQL.
 - Open DNS zone management (both Cloudflare and PowerDNS — zones, records, DNSSEC, propagation, health check, changelog, and Cloudflare zone settings/cache/token rotation) to non-admin accounts (`user`, `reseller`, and transferred zones for `client`), strictly owner-scoped by `user_id`, with administrator zone transfer (`POST /api/dns/zones/{id}/transfer`) and admin ownership listing (`GET /api/admin/dns/zones`). PowerDNS AXFR/NOTIFY replication stays administrator-only.
+
+## [2.273.3]
+
+### Fixed — a registry that limits the pull rate failed the deploy at once
+
+- When a registry answers with a wait (`retry-after`), the agent now waits and pulls again, up to five times over about half a minute, before it reports the failure. A registry that asks for more than a minute, or names no wait, is reported at once as before.
+
+### Fixed — the Temporal Server template never started
+
+- It asked the image for a database driver it does not know (`postgresql`), left the database port at MySQL's `3306`, and published port `8233`, where nothing listens. It now uses `postgres12` on port `5432` and publishes the gRPC port `7233` that SDK workers connect to. The image has no web UI.
+- The database is now named `temporal_server`. The image does not create a database whose name is the user's name, so with the user `temporal` and its default database `temporal` it restarted forever on a server where nobody had made that database.
+- Temporal needs a PostgreSQL user that may create databases. A database made on the Databases page does not allow that.
+- A Temporal app deployed from the old template cannot be repaired by editing its settings, because its published port is wrong too. Delete it and deploy it again; it never ran, so there is nothing in it to lose.
+
+### Fixed — a failed image pull reported only "Docker stream error"
+
+- When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
+
+## [2.273.2]
+
+### Security — app templates deployed vulnerable or abandoned images
+
+- Many one-click templates pointed at images with published critical vulnerabilities, or at release lines that no longer get updates. They now deploy maintained versions.
+- **Updating DockPanel does not change apps you already run.** On the Apps page, **Update** pulls the same tag again, so it does not move an app off a tag that is no longer built. Use **Version** and set the new tag.
+- **Back up first**, both the app's data (`/var/lib/dockpanel/apps/NAME`) and its database. Most of these apps convert their data when a new major version starts, and the old version cannot read it afterwards. Read the app's own upgrade notes before a major jump.
+
+| Template | Before | Now |
+|---|---|---|
+| Adminer | `4` | `6` |
+| Bazarr | `1.6.0` | `1.6.3` |
+| Directus | `11` | `12` |
+| Element Web | `v1.12.27` | `v1.12.38` |
+| Forgejo | `9` | `15` |
+| FreshRSS | `1.29.1` | `1.31.0` |
+| Gitea | `1` | `28` |
+| Graylog | `6.1` | `7.1` |
+| Jellyfin | `10` | `12` |
+| Langflow | `1.12.0` | `1.14.1` |
+| Mailpit | `v1.30` | `v1` |
+| Nextcloud | `30` | `34` |
+| NocoDB | `2026.08.2` | `2026.12.0` |
+| Outline | `1.9` | `1.14` |
+| pgAdmin | `8` | `9` |
+| Pi-hole | `2024.07.0` | `2026.12.0` |
+| Redash | `8.0.0.b32245` | `26.9.0` |
+| Docker Registry | `2` | `3` |
+| Rocket.Chat | `8.7.0` | `8.7.4` |
+| SeaweedFS | `4.45` | `4.59` |
+| SonarQube | `10-community` | `community` |
+| SurrealDB | `v3.2.4` | `v3.3` |
+| Tautulli | `2.18.1` | `2.19.1` |
+| Trilium | `triliumnext/notes:v0.95.0` | `triliumnext/trilium:v0.108.1` |
+| Typebot | `2` | `3` |
+| Umami | `postgresql-v2.15.1` | `3` |
+| WordPress (Docker) | `6-apache` | `7-apache` |
+
+The Authentik and Wazuh templates moved to newer tags too, but neither is a working one-click deploy.
+
+Steps that are particular to one app:
+
+- **Nextcloud** upgrades one major version at a time: use **Version** with `31`, wait until it answers, then `32`, `33` and `34`.
+- **Pi-hole** 6 reads the web password from `FTLCONF_webserver_api_password`, not `WEBPASSWORD`. Add it in the app's environment settings.
+- **Directus** 12 enforces its license: without a key it runs on the free Core tier.
+- **Trilium** moved to another image, and **Version** only changes the tag. Deploy a new Trilium app, **Stop** both, run `cp -a /var/lib/dockpanel/apps/OLD/home/node/trilium-data/. /var/lib/dockpanel/apps/NEW/home/node/trilium-data/` and **Start** the new one.
+- **Langflow**: do the steps below **before** anything that recreates the app, or its flows are lost.
+
+**Langflow deployed from the app template** (`NAME` is the app's name; run the commands as root on the server). Earlier releases left its database inside the container, so every **Update**, **Version** or environment edit erased it.
+
+1. On the Apps page, press **Stop**.
+2. Copy the database and key into the app's volume:
+
+   ```bash
+   for f in $(docker diff dockpanel-app-NAME | awk '/langflow\.db|\/secret_key$/{print $2}'); do
+     docker cp dockpanel-app-NAME:"$f" /var/lib/dockpanel/apps/NAME/app/langflow/
+   done
+   chown 1000 /var/lib/dockpanel/apps/NAME/app/langflow/*
+   ```
+
+3. In the app's environment settings, add `LANGFLOW_SUPERUSER_PASSWORD` if it is not there. Langflow 1.14 does not start without it.
+4. Press **Version**, set the tag to `1.14.1`, then **Start**.
+
+### Removed — MinIO, KeyDB and Focalboard templates
+
+- MinIO's images were removed from Docker Hub and quay.io; KeyDB and Focalboard have had no image since 2023. Apps already running from these templates keep running and are recreated as before.
+
+### Fixed — app templates that did not start
+
+- **pgAdmin** 9 listened on a port the panel did not publish.
+- **Outline** needs `UTILS_SECRET` and a 64-character hex `SECRET_KEY`. Both are now generated, and new apps use local file storage and a database connection without SSL (`PGSSLMODE`).
+- **Redash** needs `REDASH_COOKIE_SECRET` (now generated), its database tables, a worker and the scheduler. The app now creates or upgrades the tables when it starts and runs all three processes. It uses about 2 GB of memory.
+- **Langflow** needs a superuser password, which the deploy form now asks for, and keeps its database and key in the app's volume.
+- **SurrealDB** had no start command and only printed its help. It now stores its data in the app's volume.
+- **Typebot** answered with an error on every page: it needs a viewer URL, which the deploy form now asks for. Signing in also needs a mail server, so the form has optional SMTP fields. For a Typebot you already run, add `NEXT_PUBLIC_VIEWER_URL` and the SMTP settings in its environment settings. The template runs the builder only; published bots need Typebot's separate viewer.
+
+### Fixed — Mailpit lost its messages on every Update
+
+- Mailpit kept its database inside the container, so **Update**, **Version** and environment edits emptied the inbox. It now keeps it in the app's volume. An app you already run moves to the volume at its next such change; the messages it holds at that moment are still discarded.
+
+### Fixed — Update, Version and environment edits no longer pin the old image's settings on the new one
+
+- A recreated app kept every environment variable of the old container, including the ones the old image had set itself. After **Version** or **Update**, a new image therefore ran with the old image's `PATH` and version variables: `postgres:17` started that way from a `postgres:16` app stops with `initdb: command not found`. Only the variables you or the template set are carried over now; the rest come from the new image. **Update** also no longer carries over the old image's command, entrypoint and working directory.
+- **Version** on a container deployed from a compose file keeps the service's `command:`.
+- An app already recreated by an earlier release still holds the old values. In its environment settings, remove the variables you did not set yourself (such as `PATH`) and save.
+
+## [2.273.1]
+
+### Security — the Ghost app template deployed a version with a known SQL injection
+
+- New Ghost apps are deployed from `ghost:6`. The template used `ghost:5`, a line that is no longer updated and whose last image, 5.130.6, has a critical SQL injection that needs no sign-in ([CVE-2026-26980](https://github.com/advisories/GHSA-w52v-v783-gw97), fixed only in 6.19.1). Thanks to the reporter who wrote to security@.
+- **Updating DockPanel does not change a Ghost you already run.** Do the steps below yourself. Ghost converts its database when it first starts on 6, and 5 cannot read it afterwards, so take the backup first. Scheduled backups do not include template app data.
+
+**Ghost deployed from the app template** (`NAME` is the app's name; run the commands as root on the server):
+
+1. On the Apps page, press **Stop**.
+2. `tar -C /var/lib/dockpanel/apps -czf /root/NAME-before-ghost6.tar.gz NAME`
+3. Press **Start**, then **Version**, and set the tag to `6`. **Update** is not enough: it pulls the same `ghost:5` again.
+4. In the app's environment settings, add `security__staffDeviceVerification` = `false` (see Fixed below).
+
+To go back (this also goes back to the vulnerable version, and loses what was written on 6): **Stop**, `mv /var/lib/dockpanel/apps/NAME /root/NAME-ghost6`, `tar -C /var/lib/dockpanel/apps -xzf /root/NAME-before-ghost6.tar.gz`, **Version** `5`, then **Start** (a stopped app stays stopped).
+
+**Ghost deployed from the "Ghost + MySQL" stack template.** That template used `ghost:latest` and gave the `ghost` service no volume, so **editing the stack deletes uploaded images and themes** unless you copy them out first. `GHOST` and `DB` are the two container names (`docker ps`):
+
+1. `docker exec DB sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --no-tablespaces ghost' > /root/ghost-before-6.sql`
+2. `docker cp GHOST:/var/lib/ghost/content /root/ghost-content`
+3. On the Stacks page, edit the stack: set `image: ghost:6`, add `security__staffDeviceVerification: "false"` under the `ghost` service's `environment`, add `volumes: [ghost_content:/var/lib/ghost/content]` to that service, and add `ghost_content:` under the top-level `volumes`. Save.
+4. Copy the files back: `for d in images media files; do docker cp /root/ghost-content/$d/. GHOST:/var/lib/ghost/content/$d/; done`
+5. `docker exec GHOST chown -R node:node /var/lib/ghost/content`
+6. A custom theme is not copied back: upload it again in Ghost's admin.
+
+### Fixed
+
+- Ghost deployed from the template locked its owner out. After the first sign-in, signing in from any other browser made Ghost email a code; no mail is configured, so the sign-in hung or failed with "Failed to send email". New deploys set `security__staffDeviceVerification=false`. On an existing app, add that variable in the app's environment settings.
+- The "Ghost + MySQL" stack template now pins `ghost:6`, sets the same variable, and keeps Ghost's uploaded images and themes in a volume. Without it they were deleted whenever the stack was edited.
+
+## [2.273.0]
+
+### Fixed — a link in one site could serve another site's file (#246)
+
+nginx follows symbolic links, and it can read every site. A site's own user could point a link in its `public/` folder at a file of another site and download it through the web server, even a file that user could not read itself (measured on a Debian 13 VPS: 200 with the other site's content). Every site vhost now carries `disable_symlinks if_not_owner`, so a link is served only when the link and what it points to have the same owner. Vhosts already on disk get the line when the agent starts.
+
+A link you made yourself inside a site, owned by a different user than its target (for example one created as `root` that points at a file of the site's user), now answers 404. Give the link the target's owner (`chown -h user:group link`) to serve it again.
+
+Git Deploy with zero-downtime releases makes such links itself, so it now gives the `public` link and everything under `shared/` to the site's user, before the new release goes live. Deploys made by earlier versions are corrected when the agent starts. Before this, `shared/` stayed owned by `root`, so the application could not write into a shared folder that the deploy had just created.
+
+### Changed — every new PHP site runs as its own system account (#246)
+
+A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, a clone, a staging site, a PHP site brought in by a migration import, and a site switched from static to PHP now get their own system account: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.
+
+Sites that already exist are not touched by this release: they keep running as the shared web user until they are isolated, with **Isolate site** on the site's page (owner or administrator) or **Isolate all** on the Sites page (administrator, one server at a time), and a site that already has SFTP keeps the folder mode it has. See the Site Isolation guide. Proven on a Debian 13 VPS: a neighbour's PHP could read and list the folder with only the uid change, and was denied once the folder was closed; WordPress installed and served, cron ran as the account, rename and clone followed the account, a chrooted SFTP login read and wrote the site, and a delete left no account, group, marker, jail or pool. Run again on AlmaLinux 9 with SELinux enforcing, upgrading from 2.272.0: the same held, plus sessions, a WordPress upload, and an SFTP account made by 2.272.0.
+
+On Debian and Ubuntu the web server runs as the same user as every site not yet isolated (`www-data`), and that user can read an isolated site's folder and reach its PHP-FPM socket. So the PHP, the Node or Python app and the cron jobs of a site that is still shared can still read the files of an isolated one. Sites are fully separated from each other only once none of them is left on the shared user.
+
+### Changed — a Git Deploy site keeps its repository outside the site folder (#246)
+
+The plain (not zero-downtime) deploy kept `.git` inside the site folder, so the folder had to belong to `root` and stayed open to every other account: such a site could not be isolated. The repository is now kept in `/var/lib/dockpanel/site-repos/<domain>`, readable by `root` only, and the site folder belongs to the site like any other. An existing repository moves there at the site's next deploy, or when the site is isolated. Renaming the site moves it and deleting the site removes it.
+
+- A deploy script that runs as `root` and calls git must now name the repository: `git --git-dir="$DOCKPANEL_GIT_DIR" --work-tree=. rev-parse HEAD`.
+- A deploy script that runs as the site's user can no longer use `git` in such a site: only `root` can read the repository, and `git` answers `not a git repository`. Plain `git` already failed there before (`detected dubious ownership`), but `git --git-dir=.git` worked; a script that relied on it has to run as `root` and name the repository as above.
+- Backups no longer contain the repository. After restoring on another server, the next deploy clones it again and keeps the files git does not track; this happens only for a site the panel has deployed successfully before.
+- Changing the repository URL or the branch in the deploy settings now takes effect. Before, a deployed site kept fetching from the address it was first cloned from, and a branch change failed the deploy.
+
+### Fixed — staging sync and push, migration import and restore rewrote the site folder's owner and mode
+
+- Staging **Sync** and **Push to Prod** copied the source folder's own owner and mode onto the target folder, not only its contents. With per-site accounts that reopened the live site to other accounts, or shut a site's own PHP out of its folder. Only the contents are copied now.
+- A migration import did the same to the site's `public/` folder, which then had the owner and mode found in the archive.
+- Restoring a backup made before a site had its own account put the folder back to its old, open mode. The folder is closed again after a restore.
+- An imported PHP site did not record its PHP version; it does now.
+- On Debian and Ubuntu, a PHP site with no recorded version (imported by an earlier release, or created through the API without one) stayed on the shared PHP socket, so it ran as the web user even when it had an account of its own, and could not write its own files. It gets its own pool at the next rebuild of its web server configuration.
+- Deleting a staging site now removes its system account and SFTP login, as deleting any other site does.
+
+### Fixed — on the RHEL family, shared-pool PHP could run code as a site with its own account
+
+The socket of a site's own PHP-FPM pool belonged to `apache`, which is also the user of the shared pool, so PHP from any shared-pool site could send it a request and run a script of its own as that site, reading its files. The socket now belongs to `nginx`, and pools written by earlier versions (sites with SFTP) are rewritten when the agent starts. Debian and Ubuntu are not changed by this.
+
+### Fixed — the shared SFTP group could take the number of the next site's own group
+
+`sftp_sites` was created without a number, so once sites had accounts it took the next free one, which was the next number the panel hands out, and that site's own group then failed with "GID already exists". It is now a system group.
+
 ## [2.272.0]
 
 ### Fixed — the installer says why it stopped when GitHub's API quota is spent

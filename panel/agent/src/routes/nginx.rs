@@ -165,6 +165,8 @@ async fn put_site(
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
             let memory_mb = config.app_memory_mb.unwrap_or(512);
             let cpu_quota = config.app_cpu_quota.unwrap_or(100);
+            // It names the site's user in the unit and hands the folder over.
+            let _held = services::site_user::hold(&domain).await;
             if let Err(e) = services::app_process::create_app_service(
                 &domain,
                 cmd,
@@ -199,11 +201,11 @@ async fn put_site(
         }
     }
 
-    // A caller that names no PHP version gets the template's default socket,
-    // which only Debian has. Name the RPM family's own one instead.
+    // A caller that names no PHP version still needs one: the site's own pool,
+    // and so the account its PHP runs as, hangs on it.
     if config.runtime == "php"
         && config.php_socket.is_none()
-        && let Some(version) = services::pkg::installed_php_version().await
+        && let Some(version) = services::pkg::default_php_version().await
     {
         // The panel's wire form: resolved to the real path just below.
         config.php_socket = Some(format!("unix:/run/php/php{version}-fpm.sock"));
@@ -611,6 +613,11 @@ async fn delete_site(
     let in_service = std::path::Path::new(&config_path).exists();
     let (_, parked) = services::nginx::vhost_paths(&domain);
     let site_dir = format!("/var/www/{domain}");
+    // Git Deploy keeps the repository outside the site folder. It goes first: the
+    // next site of this name must not inherit it, whatever else is left here.
+    if let Err(e) = services::site_repo::remove(&domain) {
+        tracing::warn!("Failed to remove the Git repository of {domain}: {e}");
+    }
     if !in_service
         && !std::path::Path::new(&parked).exists()
         && !std::path::Path::new(&site_dir).exists()
@@ -1156,6 +1163,23 @@ async fn rename_site(
             })));
         }
         tracing::info!("Renamed site dir: {old_dir} → {new_dir}");
+    }
+
+    // 1b. The Git Deploy repository, if the site has one. Whatever sits under the
+    // new name is a leftover of a site that is gone.
+    let old_repo = services::site_repo::path(&old_domain);
+    if old_repo.exists() {
+        let new_repo = services::site_repo::path(new_domain);
+        let moved = services::site_repo::replace_dir(&new_repo).and_then(|()| {
+            journal.rename(&old_repo.to_string_lossy(), &new_repo.to_string_lossy())
+        });
+        if let Err(e) = moved {
+            let report = journal.undo().await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
+                success: false,
+                message: format!("Failed to move the Git repository: {e}.{}", report.stuck_note()),
+            })));
+        }
     }
 
     // 2. Read nginx config and replace domain references

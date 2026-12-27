@@ -1,6 +1,13 @@
-//! Per-site SFTP accounts (GH #108).
+//! Per-site accounts (GH #108, #246).
 //!
-//! Each SFTP-enabled site gets its own Linux uid/gid (allocated by the panel,
+//! A site's account and its SFTP login are two separate things. The ACCOUNT is
+//! the site's own Linux uid/gid: it owns the files and runs the site's PHP-FPM
+//! pool, which is what keeps one tenant's code from reading another's (#246). The
+//! JAIL is the optional SFTP login for that account: a chroot tree, its mount and
+//! membership of [`SFTP_GROUP`]. A site can have the account alone; SFTP is then
+//! switched on and off without touching the files or the pool.
+//!
+//! Each account is a Linux uid/gid (allocated by the panel,
 //! `sites.sftp_uid`/`sftp_gid`), which becomes the REAL owner of
 //! `/var/www/{domain}` — the actual per-tenant isolation. A separate jail tree
 //! under `/var/dockpanel-sftp/{domain}` is the OpenSSH `ChrootDirectory`
@@ -190,6 +197,11 @@ pub fn account_of(domain: &str) -> Option<i32> {
         .map(|u| u.uid as i32)
 }
 
+/// The uid and gid of `domain`'s own account.
+pub fn account_ids(domain: &str) -> Result<(i32, i32), String> {
+    dedicated_user(domain).map(|u| (u.uid as i32, u.gid as i32))
+}
+
 fn jail_domain(home: &str) -> Option<&str> {
     home.strip_prefix("/var/dockpanel-sftp/")
 }
@@ -271,8 +283,8 @@ async fn set_home(uid: i32, home: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Move a site's SFTP account to its new name, after the site directory has
-/// moved: owner marker, jail, mount unit and the account's home. The marker goes
+/// Move a site's account to its new name, after the site directory has moved:
+/// owner marker, jail and mount unit (when it has SFTP) and the account's home. The marker goes
 /// first, because every ownership decision about the site reads it.
 pub async fn move_account(old: &str, new: &str, uid: i32) -> Result<(), String> {
     // The new name is accepted too, so that an interrupted move can be finished.
@@ -283,30 +295,36 @@ pub async fn move_account(old: &str, new: &str, uid: i32) -> Result<(), String> 
     }
     std::fs::write(owner_marker_path(uid), format!("Domain={new}\n"))
         .map_err(|e| format!("Failed to rewrite the owner marker: {e}"))?;
-    unmount_jail(old).await?;
-
     let (old_jail, new_jail) = (jail_root(old), jail_root(new));
-    let content_dir = jail_content_dir(new);
-    let out = safe_command_unsandboxed("mkdir", &[])
-        .args(["-p", &content_dir])
-        .output()
-        .await
-        .map_err(|e| format!("mkdir failed to run: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Failed to create jail tree {content_dir}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    // An account without SFTP has no jail to move, only a home to point at the
+    // new name. The new jail counts too: an interrupted move may have made it.
+    let has_jail = std::path::Path::new(&old_jail).exists() || std::path::Path::new(&new_jail).exists();
+    if has_jail {
+        unmount_jail(old).await?;
+        let content_dir = jail_content_dir(new);
+        let out = safe_command_unsandboxed("mkdir", &[])
+            .args(["-p", &content_dir])
+            .output()
+            .await
+            .map_err(|e| format!("mkdir failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Failed to create jail tree {content_dir}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        secure_jail_root(&new_jail).await?;
+        mount_jail(new).await?;
     }
-    secure_jail_root(&new_jail).await?;
-    mount_jail(new).await?;
 
     set_home(uid, &new_jail).await?;
 
-    // `rmdir`, never a recursive delete: it removes only what is empty, so a
-    // mount that is somehow still attached cannot take the site with it.
-    let old_content = jail_content_dir(old);
-    let _ = safe_command_unsandboxed("rmdir", &[]).args([&old_content, &old_jail]).output().await;
+    if has_jail {
+        // `rmdir`, never a recursive delete: it removes only what is empty, so a
+        // mount that is somehow still attached cannot take the site with it.
+        let old_content = jail_content_dir(old);
+        let _ = safe_command_unsandboxed("rmdir", &[]).args([&old_content, &old_jail]).output().await;
+    }
     Ok(())
 }
 
@@ -389,6 +407,7 @@ pub async fn heal_web_owned_files() {
         let Some(domain) = content.lines().find_map(|l| l.strip_prefix("Domain=")) else {
             continue;
         };
+        let _held = crate::services::site_user::hold(domain).await;
         let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
             continue;
         };
@@ -399,11 +418,12 @@ pub async fn heal_web_owned_files() {
             std::fs::read_to_string(layout.config_path(domain))
                 .is_ok_and(|p| pool_runs_as(&p, &user.name))
         });
-        let should_heal = if any_pool_for_domain {
-            has_own_pool
-        } else {
-            true
-        };
+        let (live, parked) = crate::services::nginx::vhost_paths(domain);
+        let vhost = std::fs::read_to_string(parked)
+            .or_else(|_| std::fs::read_to_string(live))
+            .unwrap_or_default();
+        let should_heal = !crate::services::nginx::runs_in_shared_php_pool(domain, &vhost)
+            && (!any_pool_for_domain || has_own_pool);
         let site_dir = format!("/var/www/{domain}");
         if !should_heal || !std::path::Path::new(&site_dir).is_dir() {
             continue;
@@ -421,7 +441,7 @@ pub async fn heal_web_owned_files() {
             ),
             Err(e) => tracing::warn!("Could not run chown for {domain}: {e}"),
         }
-        if let Err(e) = tighten_site_boundary(&site_dir, &user.name).await {
+        if let Err(e) = close_owned_root(&site_dir, &user.name).await {
             tracing::warn!("Could not tighten isolation boundary for {domain}: {e}");
         }
     }
@@ -430,47 +450,47 @@ pub async fn heal_web_owned_files() {
 /// `-M` because the jail is built below, root-owned. Without it a host with
 /// `CREATE_HOME yes` (RHEL family) has `useradd` make the home itself, which
 /// SELinux denies for `useradd_t` under `/var`, failing the whole enable.
+///
+/// The home is the jail's path whether or not a jail exists: an account without
+/// SFTP is not in [`SFTP_GROUP`], so sshd never chroots to it, and the path is
+/// what ties the account to its site when the site is renamed. The shared group
+/// is joined by [`provision_jail`], not here.
 fn useradd_args(uid: i32, groupname: &str, jail: &str, username: &str) -> Vec<String> {
-    [
-        "-M",
-        "-u",
-        &uid.to_string(),
-        "-g",
-        groupname,
-        "-G",
-        SFTP_GROUP,
-        "-d",
-        jail,
-        "-s",
-        "/usr/sbin/nologin",
-        username,
-    ]
-    .map(String::from)
-    .to_vec()
+    ["-M", "-u", &uid.to_string(), "-g", groupname, "-d", jail, "-s", "/usr/sbin/nologin", username]
+        .map(String::from)
+        .to_vec()
 }
 
-/// Provision the SFTP account for `domain`: shared group (once), per-site
-/// user+group, the jail tree, the bind-mount unit, and re-owns the site's real
-/// content directory. Idempotent on the group/sshd-group-membership steps;
-/// NOT idempotent on the user/mount-unit steps (`enable_sftp` on the backend
-/// already no-ops when `sftp_enabled` is already true, so this only ever runs
-/// once per site).
+/// Provision the account AND the SFTP login of `domain`, for a site that has
+/// neither. Idempotent on the group steps; NOT idempotent on the user/mount-unit
+/// steps (`enable_sftp` on the backend already no-ops when `sftp_enabled` is
+/// already true).
 pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
+    provision_account(domain, uid, gid).await?;
+    if let Err(e) = provision_jail(domain, uid).await {
+        return Err(match remove_account(domain, uid, gid, true).await {
+            Ok(()) => format!("{e} (the new SFTP account was rolled back)"),
+            Err(t) => format!("{e} (rolling back the new SFTP account also failed: {t})"),
+        });
+    }
+    tracing::info!("SFTP provisioned for {domain}: user={} uid={uid} gid={gid}", sftp_username(uid));
+    Ok(())
+}
+
+/// Give `domain` its own account: per-site group and user, the site's files, the
+/// owner marker and the app service. No jail and no SFTP login (see
+/// [`provision_jail`]); the site's PHP-FPM pool is re-pointed at the account by
+/// the caller, through `pool_user`/`pool_group` on the next vhost rebuild.
+pub async fn provision_account(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
     let username = sftp_username(uid);
     let groupname = sftp_groupname(gid);
     let site_dir = format!("/var/www/{domain}");
     if !std::path::Path::new(&site_dir).exists() {
-        return Err(format!("{site_dir} does not exist — cannot enable SFTP"));
+        return Err(format!("{site_dir} does not exist — cannot create its account"));
     }
 
-    // 1. Shared secondary group — idempotent, ignore "already exists".
-    let _ = safe_command_unsandboxed("groupadd", &[])
-        .args([SFTP_GROUP])
-        .output()
-        .await;
-
-    // 2. Per-site primary group, then the user itself. Both are genuinely new
-    // per site — a failure here must be a real error, not swallowed.
+    // Per-site primary group, then the user itself. Both are genuinely new per
+    // site: a failure here must be a real error, not swallowed.
     let out = safe_command_unsandboxed("groupadd", &[])
         .args(["-g", &gid.to_string(), &groupname])
         .output()
@@ -483,9 +503,8 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
         ));
     }
 
-    let jail = jail_root(domain);
     let out = safe_command_unsandboxed("useradd", &[])
-        .args(useradd_args(uid, &groupname, &jail, &username))
+        .args(useradd_args(uid, &groupname, &jail_root(domain), &username))
         .output()
         .await
         .map_err(|e| format!("useradd failed to run: {e}"))?;
@@ -498,23 +517,90 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
         return Err(format!("useradd {username} (uid {uid}) failed: {stderr}"));
     }
 
-    // Everything from here on runs against a fresh account. A failure leaves
-    // that account, its jail, maybe a mount and maybe a re-owned site folder
-    // behind, while the backend keeps `sftp_enabled = false` and the next
-    // attempt allocates a NEW uid: nothing would ever clean the first one up.
-    // So undo it here, where this call has just created the account and so can
-    // prove it is its own (the owner marker is written last, so `deprovision`
-    // would refuse).
+    // Everything from here on runs against a fresh account. A failure leaves that
+    // account, maybe a re-owned site folder behind, while the backend keeps no
+    // record of it and the next attempt allocates a NEW uid: nothing would ever
+    // clean the first one up. So undo it here, where this call has just created
+    // the account and so can prove it is its own (the owner marker is written
+    // last, so `deprovision` would refuse).
     let mut handed = false;
-    if let Err(e) = provision_tree(domain, &username, &groupname, uid, &site_dir, &mut handed).await {
-        return Err(match teardown(domain, uid, gid, false, handed).await {
-            Ok(()) => format!("{e} (the new SFTP account was rolled back)"),
-            Err(t) => format!("{e} (rolling back the new SFTP account also failed: {t})"),
+    if let Err(e) = provision_files(domain, &username, &groupname, uid, &site_dir, &mut handed).await {
+        return Err(match remove_account(domain, uid, gid, handed).await {
+            Ok(()) => format!("{e} (the new account was rolled back)"),
+            Err(t) => format!("{e} (rolling back the new account also failed: {t})"),
         });
     }
 
-    tracing::info!("SFTP provisioned for {domain}: user={username} uid={uid} gid={gid}");
+    tracing::info!("Account provisioned for {domain}: user={username} uid={uid} gid={gid}");
     Ok(())
+}
+
+/// `-r`: a system group. Without it `groupadd` takes the number after the highest
+/// group in use, and once sites have accounts that is the next gid the panel's
+/// sequence hands out (measured on a VPS: `sftp_sites` got 30004, and the next
+/// site's own group then failed with "GID already exists").
+fn shared_group_args() -> [&'static str; 2] {
+    ["-r", SFTP_GROUP]
+}
+
+/// The SFTP login of a site that has an account: the jail tree, its bind mount,
+/// membership of the shared group, and the sshd drop-in. The site's files and
+/// pool are not touched.
+pub async fn provision_jail(domain: &str, uid: i32) -> Result<(), String> {
+    let username = sftp_username(uid);
+    // Shared secondary group — idempotent, ignore "already exists".
+    let _ = safe_command_unsandboxed("groupadd", &[]).args(shared_group_args()).output().await;
+    let result = build_jail(domain, &username).await;
+    if result.is_err() {
+        // Half a jail is worse than none: it may leave a mount over the site.
+        if let Err(t) = teardown_jail(domain, uid, false).await {
+            tracing::warn!("Could not undo the half-built SFTP jail of {domain}: {t}");
+        }
+    }
+    result
+}
+
+async fn build_jail(domain: &str, username: &str) -> Result<(), String> {
+    // Jail tree: root-owned boundary (OpenSSH requires this, not configurable),
+    // empty content/ mountpoint. `/var/dockpanel-sftp` is a brand-new top-level
+    // directory this feature creates on first use, so a plain
+    // `std::fs::create_dir_all` here hits the same EROFS the vmail directory does
+    // in `routes/mail.rs`: ProtectSystem=strict namespaces the agent's writable
+    // set at unit START, and a path that did not exist then is not in it
+    // regardless of what ReadWritePaths later gets updated to say — only the
+    // systemd-run escape can create it live. (Live-verified on a fresh VPS: the
+    // plain std::fs call failed with exactly this error before this fix.)
+    let content_dir = jail_content_dir(domain);
+    let out = safe_command_unsandboxed("mkdir", &[])
+        .args(["-p", &content_dir])
+        .output()
+        .await
+        .map_err(|e| format!("mkdir failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Failed to create jail tree {content_dir}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    secure_jail_root(&jail_root(domain)).await?;
+
+    // Bind-mount content/ onto the REAL, unmoved site directory.
+    mount_jail(domain).await?;
+
+    // `gpasswd`, not `usermod -aG`: it only edits the group file, so it works
+    // while the site's PHP-FPM workers run as the account.
+    let out = safe_command_unsandboxed("gpasswd", &[])
+        .args(["-a", username, SFTP_GROUP])
+        .output()
+        .await
+        .map_err(|e| format!("gpasswd failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gpasswd -a {username} {SFTP_GROUP} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    ensure_sshd_dropin().await
 }
 
 /// Make the jail root root-owned and 0755, which sshd's ChrootDirectory demands:
@@ -537,9 +623,10 @@ async fn secure_jail_root(jail: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Steps 3 to 6 of [`provision`]. `handed` turns true just before the site
-/// folder is re-owned, so the caller knows whether a rollback must hand it back.
-async fn provision_tree(
+/// Hand the site folder to the account, then record the account and move the
+/// app service. `handed` turns true just before the folder is re-owned, so the
+/// caller knows whether a rollback must hand it back.
+async fn provision_files(
     domain: &str,
     username: &str,
     groupname: &str,
@@ -547,43 +634,16 @@ async fn provision_tree(
     site_dir: &str,
     handed: &mut bool,
 ) -> Result<(), String> {
-    // 3. Jail tree: root-owned boundary (OpenSSH requires this, not
-    // configurable), empty content/ mountpoint. `/var/dockpanel-sftp` is a
-    // brand-new top-level directory this feature creates on first use, so a
-    // plain `std::fs::create_dir_all` here hits the same EROFS the vmail
-    // directory does in `routes/mail.rs`: ProtectSystem=strict namespaces the
-    // agent's writable set at unit START, and a path that did not exist then
-    // is not in it regardless of what ReadWritePaths later gets updated to
-    // say — only the systemd-run escape can create it live. (Live-verified on
-    // a fresh VPS: the plain std::fs call failed with exactly this error
-    // before this fix.)
-    let content_dir = jail_content_dir(domain);
-    let out = safe_command_unsandboxed("mkdir", &[])
-        .args(["-p", &content_dir])
-        .output()
-        .await
-        .map_err(|e| format!("mkdir failed to run: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Failed to create jail tree {content_dir}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let jail = jail_root(domain);
-    secure_jail_root(&jail).await?;
-
-    // 4. Bind-mount content/ onto the REAL, unmoved site directory.
-    mount_jail(domain).await?;
-
-    // 5. The actual isolation: re-own the real site directory. PHP-FPM's pool
-    // is re-pointed at this same identity by the caller (`put_site`, driven by
-    // `pool_user`/`pool_group` on the next vhost rebuild — the backend sends
-    // those the moment `sftp_enabled` flips true).
+    // The actual isolation: re-own the real site directory. PHP-FPM's pool is
+    // re-pointed at this same identity by the caller (`put_site`, driven by
+    // `pool_user`/`pool_group` on the next vhost rebuild).
+    // A Git Deploy repository is root's and runs as root: it leaves first.
+    crate::services::site_repo::take_in(domain).await?;
     *handed = true;
     hand_site(site_dir, username, groupname).await?;
-    tighten_site_boundary(site_dir, username).await?;
+    close_site_root(site_dir).await?;
 
-    // 6. Owner marker — written last, only once every step above has actually
+    // Owner marker — written last, only once every step above has actually
     // succeeded, so a marker on disk is never a promise this function did not
     // keep.
     if let Err(e) = std::fs::create_dir_all(OWNER_MARKER_DIR) {
@@ -593,118 +653,195 @@ async fn provision_tree(
         return Err(format!("Failed to write owner marker for uid {uid}: {e}"));
     }
 
-    // 6.5. A running node/python/rust app and its workers are systemd units with their own `User=`:
-    // left on the web user they could no longer read the tree handed over above.
+    // A running node/python/rust app and its workers are systemd units with their
+    // own `User=`: left on the web user they could no longer read the tree handed
+    // over above.
     crate::services::app_process::set_run_user(domain, username, groupname)
         .map_err(|e| format!("could not move the app service to {username}: {e}"))?;
     crate::services::site_workers::set_run_user(domain, username, groupname)
         .map_err(|e| format!("could not move worker services to {username}: {e}"))?;
-
-    ensure_sshd_dropin().await?;
-
     Ok(())
-}
-
-/// The `chown` runs that move a site tree to `user:group`.
-///
-/// A Git Deploy site keeps its repository, and the site folder itself, root's:
-/// git runs as root there and refuses (or the next deploy discards) anything
-/// another account owns. A `.git` that is not root's is the site's own file.
-fn handover_runs(site_dir: &std::path::Path, user: &str, group: &str) -> Vec<Vec<String>> {
-    use std::os::unix::fs::MetadataExt;
-    let owner = format!("{user}:{group}");
-    let root_repo = std::fs::symlink_metadata(site_dir.join(".git"))
-        .is_ok_and(|m| m.is_dir() && m.uid() == 0);
-    handover_plan(site_dir, &owner, group, root_repo)
-}
-
-fn handover_plan(site_dir: &std::path::Path, owner: &str, group: &str, root_repo: bool) -> Vec<Vec<String>> {
-    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
-    if !root_repo {
-        return vec![vec!["-R".into(), owner.into(), path(site_dir)]];
-    }
-    let mut children = vec!["-R".to_string(), owner.to_string()];
-    children.extend(
-        std::fs::read_dir(site_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name() != std::ffi::OsStr::new(".git"))
-            .map(|e| path(&e.path())),
-    );
-    let mut runs = vec![vec![format!("root:{group}"), path(site_dir)]];
-    if children.len() > 2 {
-        runs.push(children);
-    }
-    runs
 }
 
 async fn hand_site(site_dir: &str, user: &str, group: &str) -> Result<(), String> {
-    for args in handover_runs(std::path::Path::new(site_dir), user, group) {
-        let out = safe_command_unsandboxed("chown", &[])
-            .args(&args)
-            .output()
-            .await
-            .map_err(|e| format!("chown failed to run: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Could not hand {site_dir} to {user}:{group}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+    let out = safe_command_unsandboxed("chown", &[])
+        .args(["-R", &format!("{user}:{group}"), site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chown failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Could not hand {site_dir} to {user}:{group}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     Ok(())
 }
 
-/// Lock an isolated site root to `{username}:{web_group}` (`0750`) so nginx
-/// retains traversal for static assets and sockets while every other tenant
-/// user gets `EACCES`, and tighten regular `.env` files to `0600`.
-/// Flat Git-deploy roots with a root-owned `.git` keep their root owner.
-async fn tighten_site_boundary(site_dir: &str, username: &str) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    let site_path = std::path::Path::new(site_dir);
-    let root_repo = std::fs::symlink_metadata(site_path.join(".git"))
-        .is_ok_and(|m| m.is_dir() && m.uid() == 0);
-    if !root_repo {
-        let web_group = crate::services::host_env::php_site_owner().1;
-        let owner = format!("{username}:{web_group}");
-        let out = safe_command_unsandboxed("chown", &[])
-            .args([&owner, site_dir])
-            .output()
-            .await
-            .map_err(|e| format!("chown {owner} {site_dir} failed to run: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "chown {owner} {site_dir} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let out = safe_command_unsandboxed("chmod", &[])
-            .args(["0750", site_dir])
-            .output()
-            .await
-            .map_err(|e| format!("chmod 0750 {site_dir} failed to run: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "chmod 0750 {site_dir} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-    }
-    for env_path in [format!("{site_dir}/.env"), format!("{site_dir}/shared/.env")] {
+/// Mode of a site folder that only its own account and the web server may enter.
+const SITE_ROOT_CLOSED: u32 = 0o750;
+/// What every site folder was before it had an account of its own.
+const SITE_ROOT_OPEN: u32 = 0o755;
+
+/// Shut the site folder to every other account: `owner:<web group> 0750`.
+///
+/// A uid of its own is not enough. Files a site writes are world-readable (nginx
+/// has to read the static ones), so another tenant's PHP read them all (measured
+/// on a VPS: `file_get_contents` and `scandir` of a neighbour's site worked from a
+/// pool running as a different uid). Nothing can be reached without entering this
+/// folder, so closing it closes the whole tree: the web server gets in as the
+/// group, the site as the owner, everyone else not at all.
+async fn tighten_site_env_files(site_dir: &str) {
+    for rel in [".env", "shared/.env"] {
+        let env_path = format!("{site_dir}/{rel}");
         if std::fs::symlink_metadata(&env_path).is_ok_and(|m| m.file_type().is_file()) {
-            let out = safe_command_unsandboxed("chmod", &[])
+            let _ = safe_command_unsandboxed("chmod", &[])
                 .args(["0600", &env_path])
                 .output()
-                .await
-                .map_err(|e| format!("chmod 0600 {env_path} failed to run: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "chmod 0600 {env_path} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
+                .await;
         }
+    }
+}
+
+async fn close_site_root(site_dir: &str) -> Result<(), String> {
+    let (_, web_group) = crate::services::host_env::php_site_owner();
+    set_root_access(site_dir, Some(web_group), SITE_ROOT_CLOSED).await?;
+    tighten_site_env_files(site_dir).await;
+    Ok(())
+}
+
+/// Shut a site folder again after something that writes the folder's own entry:
+/// a restore unpacks the archive's `./`, mode included, so an archive made before
+/// the site had an account reopened it.
+pub async fn reclose_site_root(domain: &str) {
+    let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
+        return;
+    };
+    if let Err(e) = close_owned_root(&format!("/var/www/{domain}"), &user.name).await {
+        tracing::warn!("{e}");
+    }
+}
+
+/// [`close_site_root`] for a folder whose account already exists. The owner is
+/// set too, so a folder an older version handed to the web user does not shut its
+/// own account out.
+async fn close_owned_root(site_dir: &str, username: &str) -> Result<(), String> {
+    let (_, web_group) = crate::services::host_env::php_site_owner();
+    let owner = format!("{username}:{web_group}");
+    let out = safe_command_unsandboxed("chown", &[])
+        .args([&owner, site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chown failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("chown {owner} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    set_root_access(site_dir, None, SITE_ROOT_CLOSED).await?;
+    tighten_site_env_files(site_dir).await;
+    Ok(())
+}
+
+/// Bring a site that already has its account to what [`provision_account`] gives
+/// a new one. An SFTP account made by an earlier version has its folder at
+/// `0755`, which every other account can read, and may still have its app service
+/// on the web user. Safe to repeat.
+pub async fn close_existing_account(domain: &str) -> Result<(), String> {
+    let user = dedicated_user(domain)?;
+    crate::services::site_repo::take_in(domain).await?;
+    close_owned_root(&format!("/var/www/{domain}"), &user.name).await?;
+    crate::services::app_process::set_run_user(domain, &user.name, &user.group)
+        .map_err(|e| format!("could not move the app service to {}: {e}", user.name))?;
+    crate::services::site_workers::set_run_user(domain, &user.name, &user.group)
+        .map_err(|e| format!("could not move worker services to {}: {e}", user.name))?;
+    Ok(())
+}
+
+fn dedicated_user(domain: &str) -> Result<crate::services::site_user::SiteUser, String> {
+    crate::services::site_user::of(domain)
+        .filter(|u| u.dedicated)
+        .ok_or_else(|| format!("{domain} has no account of its own"))
+}
+
+/// Whether a site is shut to every other account. `reason` says why not.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Isolation {
+    pub isolated: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// What the folder and the PHP pool of an account site are on disk now.
+pub fn isolation(domain: &str) -> Result<Isolation, String> {
+    use std::os::unix::fs::MetadataExt;
+    let user = dedicated_user(domain)?;
+    let (_, web_gid) = crate::services::files::web_user().ok_or("this host has no web user")?;
+    let site_dir = format!("/var/www/{domain}");
+    let meta = std::fs::symlink_metadata(&site_dir).map_err(|e| format!("{site_dir}: {e}"))?;
+    let folder = folder_isolation((meta.uid(), meta.gid(), meta.mode() & 0o7777), (user.uid, web_gid));
+    // A disabled site keeps its real vhost parked; the live one is the stub.
+    let (live, parked) = crate::services::nginx::vhost_paths(domain);
+    let vhost = std::fs::read_to_string(parked)
+        .or_else(|_| std::fs::read_to_string(live))
+        .unwrap_or_default();
+    Ok(with_php_pool(folder, crate::services::nginx::runs_in_shared_php_pool(domain, &vhost)))
+}
+
+/// A closed folder does not isolate a site whose PHP still runs as the shared
+/// web user (the site's own pool was refused, say): that user is the folder's
+/// group.
+fn with_php_pool(folder: Isolation, shared_pool: bool) -> Isolation {
+    if folder.isolated && shared_pool {
+        return Isolation { isolated: false, reason: Some("PHP still runs in the shared pool") };
+    }
+    folder
+}
+
+/// `folder` is its owner, group and mode; `want` the account and the web group.
+fn folder_isolation(folder: (u32, u32, u32), want: (u32, u32)) -> Isolation {
+    let (owner, group, mode) = folder;
+    let reason = if owner != want.0 {
+        Some("the site folder does not belong to the site's account")
+    } else if group != want.1 {
+        Some("the site folder is not in the web server's group")
+    } else if mode != SITE_ROOT_CLOSED {
+        Some("the site folder is not at mode 0750")
+    } else {
+        None
+    };
+    Isolation { isolated: reason.is_none(), reason }
+}
+
+/// Undo [`close_site_root`] for a site going back to the shared web user. Only a
+/// folder at the mode that function sets: anything else was changed by hand.
+async fn reopen_site_root(site_dir: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let closed = std::fs::metadata(site_dir)
+        .is_ok_and(|m| m.permissions().mode() & 0o7777 == SITE_ROOT_CLOSED);
+    if !closed {
+        return;
+    }
+    if let Err(e) = set_root_access(site_dir, None, SITE_ROOT_OPEN).await {
+        tracing::warn!("{e}");
+    }
+}
+
+async fn set_root_access(site_dir: &str, group: Option<&str>, mode: u32) -> Result<(), String> {
+    if let Some(group) = group {
+        let out = safe_command_unsandboxed("chgrp", &[])
+            .args([group, site_dir])
+            .output()
+            .await
+            .map_err(|e| format!("chgrp failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("chgrp {group} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    }
+    let out = safe_command_unsandboxed("chmod", &[])
+        .args([&format!("{mode:o}"), site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chmod failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("chmod {mode:o} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
 }
@@ -715,19 +852,33 @@ fn pool_runs_as(pool: &str, username: &str) -> bool {
         .any(|(key, value)| key.trim() == "user" && value.trim() == username)
 }
 
-/// Tear down everything [`provision`] created. `last_sftp_site` tells us
-/// whether to also remove the shared sshd drop-in — the caller (the backend)
-/// derives this from the `sites` table, not from re-scanning this box, since
-/// the DB is the source of truth for how many sites still have SFTP enabled.
+/// Tear down everything [`provision`] created: the SFTP login (if the site has
+/// one) and the account, and hand the files back to the web user.
+/// `last_sftp_site` tells us whether to also remove the shared sshd drop-in — the
+/// caller (the backend) derives this from the `sites` table, not from re-scanning
+/// this box, since the DB is the source of truth for how many sites still have
+/// SFTP enabled.
 pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool) -> Result<(), String> {
-    if !crate::services::ownership::sftp_user(uid, domain).may_delete() {
-        return Err(format!(
-            "uid {uid} does not carry an owner marker naming {domain} — refusing to tear down \
-             an account this agent cannot prove belongs to this site"
-        ));
-    }
+    check_marker(domain, uid)?;
+    teardown_jail(domain, uid, last_sftp_site).await?;
+    remove_account(domain, uid, gid, true).await
+}
 
-    teardown(domain, uid, gid, last_sftp_site, true).await
+/// Switch SFTP off for a site and keep its account: the files stay the account's
+/// and the PHP-FPM pool keeps running as it.
+pub async fn deprovision_jail(domain: &str, uid: i32, last_sftp_site: bool) -> Result<(), String> {
+    check_marker(domain, uid)?;
+    teardown_jail(domain, uid, last_sftp_site).await
+}
+
+fn check_marker(domain: &str, uid: i32) -> Result<(), String> {
+    if crate::services::ownership::sftp_user(uid, domain).may_delete() {
+        return Ok(());
+    }
+    Err(format!(
+        "uid {uid} does not carry an owner marker naming {domain} — refusing to tear down \
+         an account this agent cannot prove belongs to this site"
+    ))
 }
 
 /// `userdel`/`groupdel` exit 6 when the name is already gone: that is the goal,
@@ -743,51 +894,19 @@ fn account_removal_verdict(tool: &str, name: &str, out: &std::process::Output) -
     ))
 }
 
-/// The body of [`deprovision`] without its ownership check, so `provision` can
-/// undo an account it has just created and not yet marked. `revert_owner` is
-/// false when the site folder was never handed to the account.
-async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert_owner: bool) -> Result<(), String> {
+/// Take the SFTP login away from an account: unmount and remove the jail, leave
+/// the shared group, lock the password. Every step is idempotent, so a retry after
+/// a failure finishes the job. The site's files and its pool are not touched.
+async fn teardown_jail(domain: &str, uid: i32, last_sftp_site: bool) -> Result<(), String> {
     let username = sftp_username(uid);
-    let groupname = sftp_groupname(gid);
-    let site_dir = format!("/var/www/{domain}");
 
-    // 1. Detach the bind mount FIRST — a chown while the site dir is still
-    // mounted into the jail is safe either way (the mount is transparent to
-    // path-based tools), but tearing down in this order means a failure here
-    // leaves the account still enabled rather than half-disabled.
+    // Detach the bind mount FIRST: an error here means the mount may still be
+    // there, so nothing under the jail may be removed.
     unmount_jail(domain).await?;
 
-    // 2. Revert the real content back to the shared identity every other site
-    // uses. The caller updates `sftp_enabled = false` and rebuilds the vhost
-    // (reverting the PHP-FPM pool) in the SAME transition — order between
-    // this and that rebuild does not matter, since both converge on
-    // `www-data` and neither reads the other's intermediate state.
-    if revert_owner && std::path::Path::new(&site_dir).exists() {
-        let (u, g) = crate::services::host_env::php_site_owner();
-        if let Err(e) = hand_site(&site_dir, u, g).await {
-            tracing::warn!("{e}");
-        }
-        let _ = safe_command_unsandboxed("chmod", &[])
-            .args(["0755", &site_dir])
-            .output()
-            .await;
-    }
-
-    // 2.5. The app service and workers back to the web user BEFORE the account goes: the
-    // units have `Restart=always`, so any still naming a deleted user crash-loop.
-    {
-        let (u, g) = crate::services::host_env::php_site_owner();
-        if let Err(e) = crate::services::app_process::set_run_user(domain, u, g) {
-            tracing::warn!("Could not move the app service of {domain} back to {u}: {e}");
-        }
-        if let Err(e) = crate::services::site_workers::set_run_user(domain, u, g) {
-            tracing::warn!("Could not move worker services of {domain} back to {u}: {e}");
-        }
-    }
-
-    // 3. Remove the jail scaffolding — this is agent-created infrastructure,
-    // never site data (the real content lived at `site_dir` the whole time).
-    // Same unsandboxed-escape requirement as creation (see provision()).
+    // The jail is agent-created scaffolding, never site data (the real content
+    // lived at the site folder the whole time). Same unsandboxed-escape
+    // requirement as creation (see `build_jail`).
     let jail = jail_root(domain);
     let out = safe_command_unsandboxed("rm", &[]).args(["-rf", &jail]).output().await;
     match out {
@@ -799,12 +918,62 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         Ok(_) => {}
     }
 
-    // 3.5. Stop a PHP-FPM pool still running as this account — the file removed
+    // Not a member (any more, or yet) is the goal, so the exit code is ignored.
+    let _ = safe_command_unsandboxed("gpasswd", &[]).args(["-d", &username, SFTP_GROUP]).output().await;
+    let _ = safe_command_unsandboxed("gpasswd", &[]).args(["-d", &username, SSH_SHELL_GROUP]).output().await;
+    let _ = safe_command_unsandboxed("usermod", &[]).args(["-s", "/usr/sbin/nologin", &username]).output().await;
+    // No password may outlive the login it was for.
+    let _ = safe_command_unsandboxed("usermod", &[]).args(["-L", &username]).output().await;
+
+    if last_sftp_site {
+        let _ = std::fs::remove_file(SSHD_DROPIN);
+        let _ = reload_sshd_validated().await;
+    }
+    Ok(())
+}
+
+/// Remove a site's account: its files back to the web user (`revert_owner`),
+/// the app service back to the web user, the pool, the processes, the user, the
+/// group and the owner marker. The jail must already be gone ([`teardown_jail`]).
+async fn remove_account(domain: &str, uid: i32, gid: i32, revert_owner: bool) -> Result<(), String> {
+    let username = sftp_username(uid);
+    let groupname = sftp_groupname(gid);
+    let site_dir = format!("/var/www/{domain}");
+
+    // 1. Revert the real content back to the shared identity every other site
+    // used to have. The caller rebuilds the vhost (reverting the PHP-FPM pool) in
+    // the SAME transition — order between this and that rebuild does not matter,
+    // since both converge on `www-data` and neither reads the other's
+    // intermediate state.
+    if revert_owner && std::path::Path::new(&site_dir).exists() {
+        let (u, g) = crate::services::host_env::php_site_owner();
+        if let Err(e) = crate::services::site_repo::take_in(domain).await {
+            tracing::warn!("{e}");
+        }
+        if let Err(e) = hand_site(&site_dir, u, g).await {
+            tracing::warn!("{e}");
+        }
+        reopen_site_root(&site_dir).await;
+    }
+
+    // 2. The app service and workers back to the web user BEFORE the account goes:
+    // the units have `Restart=always`, so any still naming a deleted user crash-loop.
+    {
+        let (u, g) = crate::services::host_env::php_site_owner();
+        if let Err(e) = crate::services::app_process::set_run_user(domain, u, g) {
+            tracing::warn!("Could not move the app service of {domain} back to {u}: {e}");
+        }
+        if let Err(e) = crate::services::site_workers::set_run_user(domain, u, g) {
+            tracing::warn!("Could not move worker services of {domain} back to {u}: {e}");
+        }
+    }
+
+    // 3. Stop a PHP-FPM pool still running as this account — the file removed
     // and RELOADED before any process is killed: the root-owned master respawns
     // workers for as long as the config names the uid, so `pkill` alone loses
     // that race and `userdel` then refuses.
     //
-    // Only a pool of THIS account. `disable` has already rewritten the pool for
+    // Only a pool of THIS account. The caller has already rewritten the pool for
     // the web user by the time this runs; removing that one left the vhost
     // pointing at a socket nobody served (502).
     for layout in fpm_pools::layouts().await {
@@ -812,10 +981,10 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         let pool_path = layout.config_path(domain);
         if std::fs::read_to_string(&pool_path).is_ok_and(|pool| pool_runs_as(&pool, &username)) {
             if let Err(e) = fpm_pools::remove(&pool_path).await {
-                tracing::warn!("Failed to remove PHP-FPM pool {pool_path} before SFTP teardown: {e}");
+                tracing::warn!("Failed to remove PHP-FPM pool {pool_path} before account removal: {e}");
             }
             if let Err(e) = crate::services::nginx::reload_php_fpm(version).await {
-                tracing::warn!("Failed to reload php{version}-fpm before SFTP teardown: {e}");
+                tracing::warn!("Failed to reload php{version}-fpm before account removal: {e}");
             }
         }
     }
@@ -823,27 +992,25 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
     // 4. Kill anything still running as this uid, THEN remove the account.
     //
     // Live-verified twice, via two DIFFERENT callers: `userdel` refuses to
-    // remove a uid with a running process, and the PHP-FPM pool's own
-    // workers are still alive under it at this point unless the caller
-    // happened to revert+reload the pool first. The `disable` path does that
-    // (as a necessary step in its own right — the pool must go back to
-    // www-data regardless), which was enough to unblock userdel there. Site
-    // DELETION's teardown only ever *removes the pool config file*
-    // (`nginx.rs::delete_site`, no reload) — deleting the file does not stop
-    // an already-running worker, so the exact same "account still exists
-    // after teardown reports success" failure reproduced through that path
-    // with no shared code to have fixed it in one place. Rather than adding
-    // a third caller-side ordering requirement (or trusting a fourth one
-    // later gets it right), this function no longer depends on the caller
-    // having cleared the uid's processes at all: `pkill -9 -u` first, THEN
-    // userdel, makes deprovision() correct on its own regardless of what
-    // else is or isn't still running under this identity.
+    // remove a uid with a running process, and the PHP-FPM pool's own workers are
+    // still alive under it at this point unless the caller happened to
+    // revert+reload the pool first. The `disable` path does that (as a necessary
+    // step in its own right — the pool must go back to www-data regardless),
+    // which was enough to unblock userdel there. Site DELETION only ever
+    // *removes the pool config file* (`nginx.rs::delete_site`, no reload) —
+    // deleting the file does not stop an already-running worker, so the exact
+    // same "account still exists after teardown reports success" failure
+    // reproduced through that path with no shared code to have fixed it in one
+    // place. So this function does not depend on the caller having cleared the
+    // uid's processes at all: `pkill -9 -u` first, THEN userdel, makes it correct
+    // on its own regardless of what else is or isn't still running under this
+    // identity.
     let _ = safe_command_unsandboxed("pkill", &[]).args(["-9", "-u", &uid.to_string()]).output().await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    // An account that is still there must not read as "disabled": the backend
-    // clears `sftp_enabled` on Ok, and a later enable then fails on the stale
-    // group/user. An error leaves the flag set, so the disable can be retried
+    // An account that is still there must not read as removed: the backend
+    // clears its record on Ok, and a later create then fails on the stale
+    // group/user. An error leaves the record, so the removal can be retried
     // (every step above is idempotent). `userdel` goes first: the group is the
     // user's primary one and cannot go while the user stands.
     let out = safe_command_unsandboxed("userdel", &[]).args([&username]).output().await
@@ -857,12 +1024,7 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
     let _ = std::fs::remove_file(format!("{LEGACY_SFTP_KEYS_DIR}/{username}"));
     fpm_pools::remove_state_dirs(&username).await;
 
-    if last_sftp_site {
-        let _ = std::fs::remove_file(SSHD_DROPIN);
-        let _ = reload_sshd_validated().await;
-    }
-
-    tracing::info!("SFTP deprovisioned for {domain}: user={username}");
+    tracing::info!("Account removed for {domain}: user={username}");
     Ok(())
 }
 
@@ -1100,6 +1262,32 @@ mod tests {
     use sha_crypt::PasswordVerifier;
 
     #[test]
+    fn a_folder_is_isolated_only_when_the_account_owns_it_and_others_cannot_enter() {
+        let want = (30001, 33);
+        assert_eq!(folder_isolation((30001, 33, 0o750), want), Isolation { isolated: true, reason: None });
+        // A folder of the web user, of the account's own group (the web server
+        // cannot enter), or left open.
+        for folder in [
+            (33, 33, 0o750),
+            (30001, 30001, 0o750),
+            (30001, 33, 0o755),
+        ] {
+            let got = folder_isolation(folder, want);
+            assert!(!got.isolated && got.reason.is_some(), "{folder:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_folder_is_not_isolation_while_php_runs_in_the_shared_pool() {
+        let closed = Isolation { isolated: true, reason: None };
+        let got = with_php_pool(closed, true);
+        assert!(!got.isolated && got.reason.is_some());
+        assert!(with_php_pool(Isolation { isolated: true, reason: None }, false).isolated);
+        let open = Isolation { isolated: false, reason: Some("folder") };
+        assert_eq!(with_php_pool(open, true).reason, Some("folder"));
+    }
+
+    #[test]
     fn a_failed_account_removal_is_an_error_but_an_absent_account_is_not() {
         use std::os::unix::process::ExitStatusExt;
         let out = |code: i32, err: &str| std::process::Output {
@@ -1198,22 +1386,6 @@ mod tests {
     }
 
     #[test]
-    fn a_root_repository_is_never_handed_over() {
-        let dir = std::env::temp_dir().join(format!("dp-handover-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::create_dir_all(dir.join("public")).unwrap();
-
-        let runs = super::handover_plan(&dir, "u:g", "g", true);
-        assert_eq!(runs[0], ["root:g".to_string(), dir.to_string_lossy().into_owned()]);
-        assert_eq!(runs[1], ["-R".to_string(), "u:g".into(), dir.join("public").to_string_lossy().into_owned()]);
-        assert!(!runs.iter().flatten().any(|a| a.ends_with(".git")));
-
-        let whole = super::handover_plan(&dir, "u:g", "g", false);
-        assert_eq!(whole, [["-R".to_string(), "u:g".into(), dir.to_string_lossy().into_owned()]]);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn only_this_accounts_pool_is_removed() {
         use super::pool_runs_as;
         assert!(pool_runs_as("[a]\nuser = sftp30001\ngroup = sftpg30001\n", "sftp30001"));
@@ -1227,5 +1399,24 @@ mod tests {
         assert!(args.contains(&"-M".to_string()), "{args:?}");
         assert!(!args.contains(&"-m".to_string()), "{args:?}");
         assert_eq!(args.last().map(String::as_str), Some("sftp30001"));
+    }
+
+    /// An account is not an SFTP login. Joining the shared group is what makes
+    /// sshd chroot a user, so `useradd` must leave it to `provision_jail`: an
+    /// account made with it would be one half-built login per PHP site.
+    /// The shared group is made after the first sites already have accounts, so
+    /// it must stay out of the 30000+ range the per-site gids are drawn from.
+    #[test]
+    fn the_shared_group_is_a_system_group() {
+        assert_eq!(super::shared_group_args(), ["-r", "sftp_sites"]);
+    }
+
+    #[test]
+    fn a_new_account_is_not_in_the_sftp_group() {
+        let args = super::useradd_args(30001, "sftpg30001", "/var/dockpanel-sftp/example.com", "sftp30001");
+        assert!(!args.iter().any(|a| a == "-G" || a == super::SFTP_GROUP), "{args:?}");
+        // The home still names the jail, which is how a rename finds the account.
+        assert!(args.windows(2).any(|w| w == ["-d", "/var/dockpanel-sftp/example.com"]), "{args:?}");
+        assert_eq!(super::jail_domain("/var/dockpanel-sftp/example.com"), Some("example.com"));
     }
 }

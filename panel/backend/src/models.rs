@@ -153,6 +153,10 @@ pub struct Site {
     pub sftp_uid: Option<i32>,
     pub sftp_gid: Option<i32>,
     pub ssh_shell_enabled: bool,
+    /// What the server last said about the site being shut to other accounts
+    /// (GH #246), and why not.
+    pub isolated: bool,
+    pub isolation_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
