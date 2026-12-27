@@ -5,9 +5,10 @@ use bollard::container::{
     RenameContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
+use bollard::models::{ContainerConfig, ImageConfig};
 use bollard::Docker;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio_stream::StreamExt;
 
 /// Where a template app's persistent volumes are bind-mounted from.
@@ -326,12 +327,6 @@ static GPU_RECOMMENDED_TEMPLATES: &[&str] = &[
 /// keep deciding its own startup, so upstream can change it without this catalogue
 /// silently overriding them.
 ///
-/// `minio` needs it because `minio/minio`'s default `CMD` is `["minio"]`, which
-/// prints usage and **exits 0**. Nothing here crashes — the container simply has no
-/// supervised process, so `unless-stopped` restarts it forever at `ExitCode: 0`
-/// (issue #101). `/data` is the path the template already mounts a volume at, so the
-/// served directory and the persisted directory are the same one; a `server` command
-/// pointed anywhere else would come up healthy and lose every object on restart.
 /// What a domain-derived env var should be filled in with.
 ///
 /// The variants are the shapes real apps ask for, and they are not
@@ -445,24 +440,56 @@ fn domain_env_for(template_id: &str, domain: &str) -> Vec<(&'static str, String)
 }
 
 /// Variables an image refuses to start without, whose value only has to be random:
-/// 32 bytes written as 64 hex characters, made once at deploy.
+/// 32 bytes written as 64 hex characters.
 ///
-/// Not an [`EnvVarDef`], because the operator has nothing to decide here and the
-/// form's generator makes 24 non-hex characters. Every recreate path starts from
-/// the container's own env, so the value outlives updates. That matters: Homarr
-/// encrypts stored integration credentials with it.
-static TEMPLATE_GENERATED_HEX_ENV: &[(&str, &str)] = &[("homarr", "SECRET_ENCRYPTION_KEY")];
+/// Not an [`EnvVarDef`] the operator must fill, because there is nothing to decide and the
+/// form's generator makes 24 non-hex characters. Made at deploy, and by a recreate that
+/// finds it missing (a tag change can reach a release that newly demands it). Every
+/// recreate starts from the container's own env, so a value outlives updates. That
+/// matters: Homarr encrypts stored integration credentials with it.
+static TEMPLATE_GENERATED_HEX_ENV: &[(&str, &str)] = &[
+    ("homarr", "SECRET_ENCRYPTION_KEY"),
+    ("outline", "SECRET_KEY"),
+    ("outline", "UTILS_SECRET"),
+    ("redash", "REDASH_COOKIE_SECRET"),
+];
 
-/// Append this template's generated variables, unless the deploy already set one.
-fn add_generated_env(template_id: &str, env_list: &mut Vec<String>) {
-    for (_, name) in TEMPLATE_GENERATED_HEX_ENV
+/// Variables the way the panel runs a template makes necessary. Added like the generated
+/// ones, to a deploy and to a recreate that lacks them.
+///
+/// pgAdmin 9 sees `no-new-privileges` and moves to port 8080, which nothing publishes.
+/// Langflow keeps its database and key in the container's own layer, which a recreate
+/// discards; these put both in the template's volume. Mailpit's default database is a
+/// temporary file in that layer too.
+static TEMPLATE_FIXED_ENV: &[(&str, &str, &str)] = &[
+    ("pgadmin", "PGADMIN_LISTEN_PORT", "80"),
+    ("langflow", "LANGFLOW_CONFIG_DIR", "/app/langflow"),
+    ("langflow", "LANGFLOW_SAVE_DB_IN_CONFIG_DIR", "true"),
+    ("mailpit", "MP_DATABASE", "/data/mailpit.db"),
+];
+
+/// Append this template's fixed and generated variables, unless already set.
+fn add_catalogue_env(template_id: &str, env_list: &mut Vec<String>) {
+    let fixed = TEMPLATE_FIXED_ENV
+        .iter()
+        .filter(|(id, ..)| *id == template_id)
+        .map(|(_, name, value)| (*name, value.to_string()));
+    let generated = TEMPLATE_GENERATED_HEX_ENV
         .iter()
         .filter(|(id, _)| *id == template_id)
-    {
+        .map(|(_, name)| (*name, hex::encode(rand::random::<[u8; 32]>())));
+    for (name, value) in fixed.chain(generated) {
         let prefix = format!("{name}=");
         if !env_list.iter().any(|e| e.starts_with(&prefix)) {
-            env_list.push(format!("{prefix}{}", hex::encode(rand::random::<[u8; 32]>())));
+            env_list.push(format!("{prefix}{value}"));
         }
+    }
+}
+
+/// [`add_catalogue_env`] for a recreate, which knows the template only by its label.
+fn add_catalogue_env_for(labels: Option<&HashMap<String, String>>, env_list: &mut Vec<String>) {
+    if let Some(template_id) = labels.and_then(|l| l.get("dockpanel.app.template")) {
+        add_catalogue_env(template_id, env_list);
     }
 }
 
@@ -534,7 +561,6 @@ fn is_domain_derived(template_id: &str, name: &str) -> bool {
 }
 
 static TEMPLATE_CMD: &[(&str, &[&str])] = &[
-    ("minio", &["server", "/data", "--console-address", ":9001"]),
     // Each entry below was established by RUNNING the image and observing it
     // both ways: with no command it exits, with this command it stays up and
     // answers on its port. `cloudflared`'s own default Cmd is ["version"], so
@@ -544,6 +570,9 @@ static TEMPLATE_CMD: &[(&str, &[&str])] = &[
     ("cloudflared", &["tunnel", "run"]),
     ("ntfy", &["serve"]),
     ("trivy", &["server", "--listen", "0.0.0.0:8080"]),
+    // Without a path it keeps everything in memory. The agent gives the volume to the
+    // image's `nonroot` user, so it can write there.
+    ("surrealdb", &["start", "rocksdb:/data/database"]),
     ("keycloak", &["start-dev"]),
     // Plausible's image entrypoint does not migrate. Upstream's own compose file
     // supplies this exact chain, and without it the app meets an empty schema on
@@ -555,6 +584,20 @@ static TEMPLATE_CMD: &[(&str, &[&str])] = &[
             "sh",
             "-c",
             "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run",
+        ],
+    ),
+    // The image's default `server` creates no tables (the sign-in page answers 500) and
+    // runs no queries: those need a worker and the scheduler beside it. Any of the three
+    // exiting ends the container, so the restart policy brings all of them back.
+    (
+        "redash",
+        &[
+            "bash",
+            "-c",
+            "/app/manage.py database create_tables && /app/manage.py db upgrade || exit 1; \
+             trap 'kill $(jobs -p); wait; exit 0' TERM INT; \
+             /app/bin/docker-entrypoint scheduler & /app/bin/docker-entrypoint worker & \
+             /app/bin/docker-entrypoint server & wait -n; exit 1",
         ],
     ),
 ];
@@ -577,7 +620,38 @@ fn template_cmd(id: &str) -> Option<Vec<String>> {
     TEMPLATE_CMD
         .iter()
         .find(|(template_id, _)| *template_id == id)
-        .map(|(_, args)| args.iter().map(|a| (*a).to_string()).collect())
+        .map(|(_, args)| *args)
+        .or_else(|| retired_template(id).map(|r| r.cmd))
+        .filter(|args| !args.is_empty())
+        .map(|args| args.iter().map(|a| (*a).to_string()).collect())
+}
+
+/// A template withdrawn from the catalogue whose containers may still be running.
+///
+/// A recreate asks the catalogue for the command to run and the paths that must survive, so
+/// dropping a row outright changes how an existing app is updated: MinIO would come back
+/// without `server /data`, print its usage and exit 0 (issue #101). Withdrawn means no new
+/// deploys; what is already running is recreated as before.
+struct RetiredTemplate {
+    id: &'static str,
+    cmd: &'static [&'static str],
+    volumes: &'static [&'static str],
+}
+
+/// MinIO's image was removed from Docker Hub and quay.io. KeyDB and Focalboard have had no
+/// image since 2023.
+static RETIRED_TEMPLATES: &[RetiredTemplate] = &[
+    RetiredTemplate {
+        id: "minio",
+        cmd: &["server", "/data", "--console-address", ":9001"],
+        volumes: &["/data"],
+    },
+    RetiredTemplate { id: "keydb", cmd: &[], volumes: &["/data"] },
+    RetiredTemplate { id: "focalboard", cmd: &[], volumes: &["/opt/focalboard/data"] },
+];
+
+fn retired_template(id: &str) -> Option<&'static RetiredTemplate> {
+    RETIRED_TEMPLATES.iter().find(|r| r.id == id)
 }
 
 /// `tecnativa/docker-socket-proxy`'s per-endpoint ACL, spelled out in full and
@@ -701,6 +775,99 @@ fn reattach_sidecar_if_any(
     env_list.retain(|e| !e.starts_with(&format!("{}=", sidecar.client_env_var)));
     env_list.push(sidecar.client_env_entry());
     Some(app_sidecar::attach_config(app_name))
+}
+
+/// Label naming the variables a deploy was asked to set, so that a recreate can tell
+/// them from the ones the image brought with it.
+pub(crate) const DECLARED_ENV_LABEL: &str = "dockpanel.env.declared";
+
+/// The value of [`DECLARED_ENV_LABEL`] for a container created with `env`.
+pub(crate) fn declared_env_label(env: &[String]) -> String {
+    env.iter().map(|e| env_name(e)).collect::<Vec<_>>().join(",")
+}
+
+fn env_name(entry: &str) -> &str {
+    entry.split_once('=').map_or(entry, |(name, _)| name)
+}
+
+/// Names somebody asked for: the deploy's own record, plus the template's variables
+/// for containers created before that record existed.
+fn declared_env_names(labels: Option<&HashMap<String, String>>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Some(labels) = labels else {
+        return names;
+    };
+    if let Some(recorded) = labels.get(DECLARED_ENV_LABEL) {
+        names.extend(recorded.split(',').map(str::to_string));
+    }
+    if let Some(template) = labels
+        .get("dockpanel.app.template")
+        .and_then(|id| TEMPLATES.iter().find(|t| t.id == id))
+    {
+        names.extend(template.env_vars.iter().map(|v| v.name.to_string()));
+    }
+    names
+}
+
+/// Remove the variables that are only there because `image` set them.
+fn drop_image_env(env: &mut Vec<String>, image: &ImageConfig, declared: &HashSet<String>) {
+    let Some(image_env) = image.env.as_ref() else {
+        return;
+    };
+    env.retain(|e| declared.contains(env_name(e)) || !image_env.contains(e));
+}
+
+/// Reduce a container's config to what was asked for on top of its image.
+///
+/// `inspect` reports the two merged. Handing all of it to a newer image pins the old
+/// image's values over the new one's: a `postgres:16` container carries a `PATH` that
+/// points at 16's binaries, and `postgres:17` started with it exits 127. What is left
+/// unset here, Docker fills from the image the new container runs.
+fn drop_image_defaults(config: &mut ContainerConfig, image: &ImageConfig) {
+    let declared = declared_env_names(config.labels.as_ref());
+    if let Some(env) = config.env.as_mut() {
+        drop_image_env(env, image, &declared);
+    }
+
+    // Docker spells "unset" as either a missing field or an empty one.
+    fn set(v: &Option<Vec<String>>) -> Option<&Vec<String>> {
+        v.as_ref().filter(|v| !v.is_empty())
+    }
+    // An overridden entrypoint makes Docker ignore the image's command, so the
+    // command can only be left to the image when the entrypoint is too.
+    if set(&config.entrypoint) == set(&image.entrypoint) {
+        config.entrypoint = None;
+        if set(&config.cmd) == set(&image.cmd) {
+            config.cmd = None;
+        }
+    }
+    if config.working_dir.as_deref().unwrap_or_default()
+        == image.working_dir.as_deref().unwrap_or_default()
+    {
+        config.working_dir = None;
+    }
+
+    if let (Some(labels), Some(image_labels)) = (config.labels.as_mut(), image.labels.as_ref()) {
+        labels.retain(|k, v| k.starts_with("dockpanel.") || image_labels.get(k) != Some(v));
+    }
+}
+
+/// The config of the image a container was created from, by ID: the tag may have moved.
+///
+/// `None` leaves the recreate carrying everything over, which is better than refusing
+/// to recreate a container because its old image was removed by hand.
+async fn image_config(docker: &Docker, image_id: Option<&str>, name: &str) -> Option<ImageConfig> {
+    let found = match image_id {
+        Some(id) => docker.inspect_image(id).await.ok().and_then(|i| i.config),
+        None => None,
+    };
+    if found.is_none() {
+        tracing::warn!(
+            "{name}: the image this container was created from cannot be inspected, so its \
+             environment and command are carried over as they are"
+        );
+    }
+    found
 }
 
 /// Additional Linux capabilities granted to specific templates on top of the
@@ -862,7 +1029,7 @@ fn named_volumes_of(mounts: &[bollard::models::MountPoint]) -> Vec<String> {
 //     branch/commit-hash tag (`develop`, `master`, a bare `sha-*`), never a
 //     numbered release — pinning to one of those would look like a version
 //     and mean nothing.
-//   - activepieces, dashy, dify, flowise, focalboard, keydb, superset: no tag
+//   - activepieces, dashy, dify, flowise, superset: no tag
 //     in the registry (searched the 200 most-recently-pushed, or the full
 //     history for smaller repos) shares `:latest`'s digest at all.
 //   - audiobookshelf, changedetection, dragonflydb, homarr, homepage, huginn,
@@ -877,7 +1044,10 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Ghost",
         description: "Professional publishing platform for blogs and newsletters",
         category: "CMS",
-        image: "ghost:5",
+        // 6, not 5: Ghost 5 is end of life and `ghost:5` stopped receiving images at
+        // 5.130.6, which has an unauthenticated SQL injection in the Content API
+        // (CVE-2026-26980, fixed only in 6.19.1).
+        image: "ghost:6",
         default_port: 2368,
         container_port: "2368/tcp",
         env_vars: &[
@@ -889,7 +1059,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
                 secret: false,
             },
             // Without these two the container could never start, and nothing here
-            // said so. `ghost:5` sets NODE_ENV=production, and Ghost's production
+            // said so. The image sets NODE_ENV=production, and Ghost's production
             // default database client is MySQL — so a deploy dialled 127.0.0.1:3306
             // inside its own network namespace, got ECONNREFUSED, and exited 2. The
             // catalogue asked the operator for a Site URL and for nothing else, so
@@ -916,6 +1086,18 @@ static TEMPLATES: &[AppTemplateDef] = &[
                 name: "database__connection__filename",
                 label: "SQLite Database File",
                 default: "/var/lib/ghost/content/data/ghost.db",
+                required: false,
+                secret: false,
+            },
+            // Ghost emails a code to any browser it has not seen before, and this
+            // template configures no mail: the sign-in answered 500 "Failed to
+            // send email" and the owner was locked out of their own site as soon
+            // as the setup session was gone. Measured on 5.130 and 6.85 alike.
+            // Set it to `true` after giving Ghost a working mail server.
+            EnvVarDef {
+                name: "security__staffDeviceVerification",
+                label: "Email a code on new-device sign-in (needs mail)",
+                default: "false",
                 required: false,
                 secret: false,
             },
@@ -971,7 +1153,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Adminer",
         description: "Lightweight database management UI supporting MySQL, PostgreSQL, SQLite",
         category: "Tools",
-        image: "adminer:4",
+        image: "adminer:6",
         default_port: 8081,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1022,7 +1204,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Gitea",
         description: "Lightweight self-hosted Git service with issues, pull requests, and CI/CD",
         category: "Development",
-        image: "gitea/gitea:1",
+        image: "gitea/gitea:28",
         default_port: 3000,
         container_port: "3000/tcp",
         env_vars: &[],
@@ -1092,9 +1274,9 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "directus",
         name: "Directus",
-        description: "Open data platform — instant REST & GraphQL API for any SQL database",
+        description: "Open data platform — instant REST & GraphQL API for any SQL database. Version 12 enforces its license: without a key it runs on the free Core tier",
         category: "CMS",
-        image: "directus/directus:11",
+        image: "directus/directus:12",
         default_port: 8055,
         container_port: "8055/tcp",
         env_vars: &[
@@ -1109,7 +1291,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Nextcloud",
         description: "Self-hosted productivity platform — files, calendar, contacts, and more",
         category: "Storage",
-        image: "nextcloud:30",
+        image: "nextcloud:34",
         default_port: 8082,
         container_port: "80/tcp",
         env_vars: &[
@@ -1179,7 +1361,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Umami",
         description: "Simple, privacy-focused website analytics",
         category: "Analytics",
-        image: "ghcr.io/umami-software/umami:postgresql-v2.15.1",
+        image: "ghcr.io/umami-software/umami:3",
         default_port: 3003,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1204,7 +1386,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "pgAdmin",
         description: "Web-based PostgreSQL management and administration tool",
         category: "Tools",
-        image: "dpage/pgadmin4:8",
+        image: "dpage/pgadmin4:9",
         default_port: 5050,
         container_port: "80/tcp",
         env_vars: &[
@@ -1212,20 +1394,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "PGADMIN_DEFAULT_PASSWORD", label: "Admin Password", default: "", required: true, secret: true },
         ],
         volumes: &["/var/lib/pgadmin"],
-    },
-    AppTemplateDef {
-        id: "minio",
-        name: "MinIO",
-        description: "High-performance S3-compatible object storage",
-        category: "Storage",
-        image: "minio/minio:RELEASE.2025-09-07T16-13-09Z",
-        default_port: 9000,
-        container_port: "9000/tcp",
-        env_vars: &[
-            EnvVarDef { name: "MINIO_ROOT_USER", label: "Root User", default: "minioadmin", required: true, secret: false },
-            EnvVarDef { name: "MINIO_ROOT_PASSWORD", label: "Root Password", default: "", required: true, secret: true },
-        ],
-        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "vaultwarden",
@@ -1270,7 +1438,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "NocoDB",
         description: "Open-source Airtable alternative — turn any database into a spreadsheet",
         category: "Tools",
-        image: "nocodb/nocodb:2026.08.2",
+        image: "nocodb/nocodb:2026.12.0",
         default_port: 8085,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1296,7 +1464,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Jellyfin",
         description: "Free media server for movies, TV shows, music, and photos",
         category: "Media",
-        image: "jellyfin/jellyfin:10",
+        image: "jellyfin/jellyfin:12",
         default_port: 8096,
         container_port: "8096/tcp",
         env_vars: &[],
@@ -1335,7 +1503,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Docker Registry",
         description: "Private Docker image registry for storing and distributing container images",
         category: "Development",
-        image: "registry:2",
+        image: "registry:3",
         default_port: 5000,
         container_port: "5000/tcp",
         env_vars: &[],
@@ -1346,22 +1514,22 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Mailpit",
         description: "Email testing tool — catches outgoing emails for dev/testing",
         category: "Development",
-        image: "axllent/mailpit:v1.30",
+        image: "axllent/mailpit:v1",
         default_port: 8025,
         container_port: "8025/tcp",
         env_vars: &[],
-        volumes: &[],
+        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "pihole",
         name: "Pi-hole",
         description: "Network-wide ad blocker and DNS sinkhole",
         category: "Networking",
-        image: "pihole/pihole:2024.07.0",
+        image: "pihole/pihole:2026.12.0",
         default_port: 8088,
         container_port: "80/tcp",
         env_vars: &[
-            EnvVarDef { name: "WEBPASSWORD", label: "Web Password", default: "", required: true, secret: true },
+            EnvVarDef { name: "FTLCONF_webserver_api_password", label: "Web Password", default: "", required: true, secret: true },
         ],
         volumes: &["/etc/pihole", "/etc/dnsmasq.d"],
     },
@@ -1410,16 +1578,18 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "outline",
         name: "Outline",
-        description: "Team knowledge base and wiki with a fast, beautiful editor",
+        description: "Team knowledge base and wiki (needs PostgreSQL and Redis; signing in again needs SMTP or OIDC)",
         category: "Tools",
-        image: "outlinewiki/outline:1.9",
+        image: "outlinewiki/outline:1.14",
         default_port: 3006,
         container_port: "3000/tcp",
         env_vars: &[
-            EnvVarDef { name: "SECRET_KEY", label: "Secret Key", default: "", required: true, secret: true },
+            EnvVarDef { name: "SECRET_KEY", label: "Secret Key (64 hex characters; empty = generated)", default: "", required: false, secret: true },
             EnvVarDef { name: "URL", label: "Application URL", default: "", required: true, secret: false },
             EnvVarDef { name: "DATABASE_URL", label: "Database URL", default: "", required: true, secret: false },
             EnvVarDef { name: "REDIS_URL", label: "Redis URL", default: "redis://localhost:6379", required: false, secret: false },
+            EnvVarDef { name: "PGSSLMODE", label: "Database SSL mode", default: "disable", required: false, secret: false },
+            EnvVarDef { name: "FILE_STORAGE", label: "File storage (local or s3)", default: "local", required: false, secret: false },
         ],
         volumes: &["/var/lib/outline/data"],
     },
@@ -1442,7 +1612,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Rocket.Chat",
         description: "Open-source team communication platform with channels, DMs, and video",
         category: "Tools",
-        image: "rocketchat/rocket.chat:8.7.0",
+        image: "rocketchat/rocket.chat:8.7.4",
         default_port: 3007,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1489,7 +1659,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Authentik",
         description: "Open-source identity provider with SSO, MFA, and user management",
         category: "Security",
-        image: "ghcr.io/goauthentik/server:2024.12",
+        image: "ghcr.io/goauthentik/server:2026.8",
         default_port: 9001,
         container_port: "9000/tcp",
         env_vars: &[
@@ -1538,7 +1708,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SonarQube",
         description: "Continuous code quality and security inspection platform",
         category: "Development",
-        image: "sonarqube:10-community",
+        image: "sonarqube:community",
         default_port: 9002,
         container_port: "9000/tcp",
         env_vars: &[
@@ -1553,7 +1723,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Forgejo",
         description: "Community-driven Git forge — lightweight Gitea fork with extra features",
         category: "Development",
-        image: "codeberg.org/forgejo/forgejo:9",
+        image: "codeberg.org/forgejo/forgejo:15",
         default_port: 3009,
         container_port: "3000/tcp",
         env_vars: &[],
@@ -1634,13 +1804,19 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Typebot",
         description: "Open-source chatbot builder with drag-and-drop visual editor",
         category: "Tools",
-        image: "baptistearno/typebot-builder:2",
+        image: "baptistearno/typebot-builder:3",
         default_port: 3012,
         container_port: "3000/tcp",
         env_vars: &[
             EnvVarDef { name: "DATABASE_URL", label: "Database URL", default: "", required: true, secret: false },
             EnvVarDef { name: "NEXTAUTH_URL", label: "NextAuth URL", default: "", required: true, secret: false },
             EnvVarDef { name: "ENCRYPTION_SECRET", label: "Encryption Secret", default: "", required: true, secret: true },
+            EnvVarDef { name: "NEXT_PUBLIC_VIEWER_URL", label: "Viewer URL (where published bots are served)", default: "", required: true, secret: false },
+            EnvVarDef { name: "SMTP_HOST", label: "SMTP host (needed to sign in by email)", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_PORT", label: "SMTP port", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_USERNAME", label: "SMTP username", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_PASSWORD", label: "SMTP password", default: "", required: false, secret: true },
+            EnvVarDef { name: "NEXT_PUBLIC_SMTP_FROM", label: "Sender address for sign-in emails", default: "", required: false, secret: false },
         ],
         volumes: &[],
     },
@@ -1802,7 +1978,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Trilium Notes",
         description: "Hierarchical note-taking application with rich text, relations, and scripting",
         category: "Tools",
-        image: "triliumnext/notes:v0.95.0",
+        image: "triliumnext/trilium:v0.108.1",
         default_port: 8383,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1888,7 +2064,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "FreshRSS",
         description: "Self-hosted RSS feed aggregator with full-text search and mobile apps",
         category: "Tools",
-        image: "freshrss/freshrss:1.29.1",
+        image: "freshrss/freshrss:1.31.0",
         default_port: 8284,
         container_port: "80/tcp",
         env_vars: &[],
@@ -2235,7 +2411,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "WordPress (Docker)",
         description: "World's most popular CMS as a Docker container with Apache and PHP",
         category: "CMS",
-        image: "wordpress:6-apache",
+        image: "wordpress:7-apache",
         default_port: 8294,
         container_port: "80/tcp",
         env_vars: &[
@@ -2366,11 +2542,13 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Langflow",
         description: "Visual framework for building multi-agent and RAG applications",
         category: "AI",
-        image: "langflowai/langflow:1.12.0",
+        image: "langflowai/langflow:1.14.1",
         default_port: 7862,
         container_port: "7860/tcp",
         env_vars: &[
             EnvVarDef { name: "LANGFLOW_AUTO_LOGIN", label: "Auto Login", default: "false", required: false, secret: false },
+            EnvVarDef { name: "LANGFLOW_SUPERUSER", label: "Admin Username", default: "langflow", required: false, secret: false },
+            EnvVarDef { name: "LANGFLOW_SUPERUSER_PASSWORD", label: "Admin Password", default: "", required: true, secret: true },
         ],
         volumes: &["/app/langflow"],
     },
@@ -2411,7 +2589,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SurrealDB",
         description: "Multi-model database for web, mobile, serverless, and backend (SQL, graph, document)",
         category: "Database",
-        image: "surrealdb/surrealdb:v3.2.4",
+        image: "surrealdb/surrealdb:v3.3",
         default_port: 8300,
         container_port: "8000/tcp",
         env_vars: &[
@@ -2444,17 +2622,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "POSTGRES_PASSWORD", label: "Password", default: "", required: true, secret: true },
         ],
         volumes: &["/var/lib/postgresql/data"],
-    },
-    AppTemplateDef {
-        id: "keydb",
-        name: "KeyDB",
-        description: "Multi-threaded fork of Redis with active replication and flash storage support",
-        category: "Database",
-        image: "eqalpha/keydb:latest",
-        default_port: 6381,
-        container_port: "6379/tcp",
-        env_vars: &[],
-        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "dragonflydb",
@@ -2584,7 +2751,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Bazarr",
         description: "Companion app for Sonarr and Radarr to manage and download subtitles",
         category: "Media",
-        image: "lscr.io/linuxserver/bazarr:1.6.0",
+        image: "lscr.io/linuxserver/bazarr:1.6.3",
         default_port: 6767,
         container_port: "6767/tcp",
         env_vars: &[
@@ -2669,7 +2836,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Tautulli",
         description: "Monitoring and tracking tool for Plex Media Server usage and statistics",
         category: "Media",
-        image: "lscr.io/linuxserver/tautulli:2.18.1",
+        image: "lscr.io/linuxserver/tautulli:2.19.1",
         default_port: 8183,
         container_port: "8181/tcp",
         env_vars: &[
@@ -2698,7 +2865,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Graylog",
         description: "Centralized log management and analysis platform with alerting",
         category: "Monitoring",
-        image: "graylog/graylog:6.1",
+        image: "graylog/graylog:7.1",
         default_port: 9200,
         container_port: "9000/tcp",
         env_vars: &[
@@ -2739,17 +2906,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
         volumes: &["/var/www/html/public/userfiles", "/var/www/html/userfiles"],
     },
     AppTemplateDef {
-        id: "focalboard",
-        name: "Focalboard",
-        description: "Open-source project management tool (Trello/Notion/Asana alternative by Mattermost)",
-        category: "Productivity",
-        image: "mattermost/focalboard:latest",
-        default_port: 8306,
-        container_port: "8000/tcp",
-        env_vars: &[],
-        volumes: &["/opt/focalboard/data"],
-    },
-    AppTemplateDef {
         id: "joplin-server",
         name: "Joplin Server",
         description: "Sync server for Joplin note-taking app with sharing and collaboration",
@@ -2774,7 +2930,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Element Web",
         description: "Feature-rich Matrix client for secure, decentralized communication",
         category: "Communication",
-        image: "vectorim/element-web:v1.12.27",
+        image: "vectorim/element-web:v1.12.38",
         default_port: 8307,
         container_port: "80/tcp",
         env_vars: &[],
@@ -2886,7 +3042,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SeaweedFS",
         description: "Fast distributed storage system for billions of files with S3 API support",
         category: "Storage",
-        image: "chrislusf/seaweedfs:4.45",
+        image: "chrislusf/seaweedfs:4.59",
         default_port: 9333,
         container_port: "9333/tcp",
         env_vars: &[],
@@ -2898,7 +3054,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Wazuh Manager",
         description: "Open-source security platform for threat detection, compliance, and incident response",
         category: "Security",
-        image: "wazuh/wazuh-manager:4.9.2",
+        image: "wazuh/wazuh-manager:4.14.8",
         default_port: 1514,
         container_port: "1514/tcp",
         env_vars: &[],
@@ -2949,15 +3105,19 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "temporal",
         name: "Temporal Server",
-        description: "Durable execution platform for reliable microservices and workflows",
+        description: "Durable workflow execution: gRPC API for SDK workers, no web UI. Needs a PostgreSQL user that may create databases",
         category: "Automation",
         image: "temporalio/auto-setup:1.29.3",
         default_port: 8315,
-        container_port: "8233/tcp",
+        container_port: "7233/tcp",
         env_vars: &[
-            EnvVarDef { name: "DB", label: "Database Type", default: "postgresql", required: false, secret: false },
+            EnvVarDef { name: "DB", label: "Database Type", default: "postgres12", required: false, secret: false },
+            EnvVarDef { name: "DB_PORT", label: "PostgreSQL Port", default: "5432", required: false, secret: false },
             EnvVarDef { name: "POSTGRES_SEEDS", label: "PostgreSQL Host", default: "", required: true, secret: false },
-            EnvVarDef { name: "POSTGRES_USER", label: "PostgreSQL User", default: "temporal", required: true, secret: false },
+            // The image skips creating the database when DBNAME equals the user (it expects
+            // a Postgres container to have made it), and DBNAME defaults to "temporal".
+            EnvVarDef { name: "DBNAME", label: "Database Name (created if missing, not the user name)", default: "temporal_server", required: false, secret: false },
+            EnvVarDef { name: "POSTGRES_USER", label: "PostgreSQL User (may create databases)", default: "temporal", required: true, secret: false },
             EnvVarDef { name: "POSTGRES_PWD", label: "PostgreSQL Password", default: "", required: true, secret: true },
         ],
         volumes: &[],
@@ -2981,9 +3141,9 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "redash",
         name: "Redash",
-        description: "Connect to any data source, visualize, and share dashboards with your team",
+        description: "Connect to any data source, visualize, and share dashboards (needs PostgreSQL, Redis and about 2 GB of RAM)",
         category: "Analytics",
-        image: "redash/redash:8.0.0.b32245",
+        image: "redash/redash:26.9.0",
         default_port: 5100,
         container_port: "5000/tcp",
         env_vars: &[
@@ -4003,6 +4163,95 @@ fn chown_root_owned_entries(
 
 /// Pull the image a new container is about to be created from.
 ///
+/// What an error from Docker actually says. bollard prints one that arrives inside a
+/// pull stream as the fixed sentence "Docker stream error" and keeps the daemon's own
+/// words (a rate limit, a dropped connection, a full disk) in a field.
+pub(crate) fn docker_error_text(e: &bollard::errors::Error) -> String {
+    match e {
+        bollard::errors::Error::DockerStreamError { error } => error.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// How often a pull is tried again when the registry asks for a wait.
+const PULL_RETRIES: u32 = 5;
+
+/// A registry that asks for more than this is not waited for: the operator is told.
+const PULL_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The wait a registry's refusal asks for, in Docker's words: `retry-after: 368.416µs,
+/// allowed: 44000/minute`. The figure is a Go duration (`1.5s`, `1m30s`).
+fn retry_after_in(message: &str) -> Option<std::time::Duration> {
+    let (_, after) = message.split_once("retry-after:")?;
+    let mut rest = after.trim_start().split([',', ' ']).next()?;
+    let mut seconds = 0.0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let number: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let letters = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        let unit = match &rest[..letters] {
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        seconds += number * unit;
+        rest = &rest[letters..];
+    }
+    std::time::Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// How long to wait before trying a refused pull again, or `None` to give up.
+///
+/// The figure asked for can be microseconds (many hosts behind one address draining a
+/// per-minute allowance), so the wait also doubles from one second.
+fn pull_retry_wait(message: &str, retries_done: u32) -> Option<std::time::Duration> {
+    let asked = retry_after_in(message)?;
+    if retries_done >= PULL_RETRIES || asked > PULL_MAX_WAIT {
+        return None;
+    }
+    Some(asked.max(std::time::Duration::from_secs(1 << retries_done)))
+}
+
+/// Pull `image`, waiting out a registry that limits the rate. Returns what Docker said
+/// about the attempt that was given up on, or `None` when a pull went through.
+pub(crate) async fn pull_image(
+    docker: &Docker,
+    image: &str,
+    credentials: Option<bollard::auth::DockerCredentials>,
+) -> Option<String> {
+    let mut retries = 0;
+    loop {
+        let mut pull = docker.create_image(
+            Some(CreateImageOptions {
+                from_image: image,
+                ..Default::default()
+            }),
+            None,
+            credentials.clone(),
+        );
+        let mut error: Option<String> = None;
+        while let Some(result) = pull.next().await {
+            if let Err(e) = result {
+                let why = docker_error_text(&e);
+                tracing::warn!("Image pull warning for {image}: {why}");
+                error = Some(why);
+            }
+        }
+        let why = error?;
+        let Some(wait) = pull_retry_wait(&why, retries) else {
+            return Some(why);
+        };
+        retries += 1;
+        tracing::info!("Registry limits the pull of {image}: trying again in {wait:?}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// The pull stream is the only place Docker says WHY it could not fetch an image: a
 /// rate limit, a tag that is gone, a refused login, a registry it cannot reach. A door
 /// that only logged that error went on to `create_container`, which answered "No such
@@ -4013,25 +4262,9 @@ pub(crate) async fn pull_for_create(
     image: &str,
     credentials: Option<bollard::auth::DockerCredentials>,
 ) -> Result<(), String> {
-    let mut pull_error: Option<String> = None;
-    tokio::time::timeout(PULL_TIMEOUT, async {
-        let mut pull = docker.create_image(
-            Some(CreateImageOptions {
-                from_image: image,
-                ..Default::default()
-            }),
-            None,
-            credentials,
-        );
-        while let Some(result) = pull.next().await {
-            if let Err(e) = result {
-                tracing::warn!("Image pull warning for {image}: {e}");
-                pull_error = Some(e.to_string());
-            }
-        }
-    })
-    .await
-    .map_err(|_| format!("Image pull timed out for {image}"))?;
+    let pull_error = tokio::time::timeout(PULL_TIMEOUT, pull_image(docker, image, credentials))
+        .await
+        .map_err(|_| format!("Image pull timed out for {image}"))?;
 
     match pull_error {
         Some(e) if docker.inspect_image(image).await.is_err() => {
@@ -4099,7 +4332,7 @@ pub async fn deploy_app(
 
     // Build environment variables: merge template defaults with user-supplied values
     let mut env_list = merge_deploy_env(template.env_vars, &env, &derived);
-    add_generated_env(template.id, &mut env_list);
+    add_catalogue_env(template.id, &mut env_list);
     // Reasserted, not merely defaulted — see `SidecarDef::client_env_entry`.
     if let Some(sc) = sidecar {
         env_list.retain(|e| !e.starts_with(&format!("{}=", sc.client_env_var)));
@@ -4261,6 +4494,8 @@ pub async fn deploy_app(
     let mut exposed_ports = HashMap::new();
     exposed_ports.insert(template.container_port.to_string(), HashMap::new());
 
+    let declared_env = declared_env_label(&env_list);
+
     let config = Config {
         image: Some(template.image.to_string()),
         // None for all but one template, which leaves the image's own CMD in charge.
@@ -4288,6 +4523,7 @@ pub async fn deploy_app(
                     template.id.to_string(),
                 ),
                 ("dockpanel.app.name".to_string(), name.to_string()),
+                (DECLARED_ENV_LABEL.to_string(), declared_env),
             ]);
             if let Some(domain) = domain {
                 labels.insert("dockpanel.app.domain".to_string(), domain.to_string());
@@ -4753,7 +4989,7 @@ fn unmounted_declared_volumes(
 fn non_catalogue_volumes(template_id: &str) -> &'static [&'static str] {
     match template_id {
         "roundcube" => &["/var/roundcube/db"],
-        _ => &[],
+        _ => retired_template(template_id).map_or(&[], |r| r.volumes),
     }
 }
 
@@ -5020,6 +5256,7 @@ async fn blue_green_update(
     // the sidecar and its network are the app's, unaffected by the swap.
     let app_name = app_data_name(config.labels.as_ref(), name);
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     let new_config = Config {
@@ -5374,7 +5611,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     // the tag resolves to locally.
     let running_image = info.image.clone();
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5401,20 +5638,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
 
     // Pull the latest image
     tracing::info!("Updating app {name}: pulling {image}");
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image.as_str(),
-            ..Default::default()
-        }),
-        None,
-        registry_credentials_for(&image),
-    );
-    let mut pull_error: Option<String> = None;
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            pull_error = Some(e.to_string());
-        }
-    }
+    let pull_error = pull_image(&docker, &image, registry_credentials_for(&image)).await;
 
     // A failed pull used to be one line in the agent's log and nothing more, so
     // the recreate below ran regardless: stop, migrate, remove, create. When the
@@ -5454,6 +5678,10 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
                  and was left untouched. Pull error: {pull_failure}"
             ));
         }
+    }
+
+    if let Some(old) = image_config(&docker, running_image.as_deref(), &name).await {
+        drop_image_defaults(&mut config, &old);
     }
 
     // Try blue-green if app has a domain and a known port — and only if running two
@@ -5540,6 +5768,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     let new_config = Config {
@@ -5620,7 +5849,8 @@ pub const IMAGE_PULL_FAILED: &str = "Failed to pull image";
 /// vars, and the `dockpanel.managed` labels (so the container vanished from the panel).
 /// This inspects the existing container and recreates it with the same `host_config`
 /// (caps, security_opt, port bindings, restart, resource limits, GPU device requests, binds),
-/// `labels`, `env`, and `exposed_ports`, only swapping the image.
+/// `labels`, `env`, and `exposed_ports`, only swapping the image. What the old image
+/// itself put in `env` and `labels` is left to the new one: see [`drop_image_defaults`].
 ///
 /// The new image's own entrypoint and working dir apply, because a tag bump may legitimately
 /// change them and `deploy_app` never overrode either. **Its command is a different case and
@@ -5654,7 +5884,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         Some(bollard::models::ContainerStateStatusEnum::RUNNING)
     );
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5671,23 +5901,20 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     // resolved Cmd forward: the resolved one may be the OLD image's default, and pinning
     // that onto a new image is the very thing this path deliberately avoids.
     let catalogue_cmd = catalogue_cmd_for(config.labels.as_ref());
+    if let Some(old) = image_config(&docker, info.image.as_deref(), &name).await {
+        drop_image_defaults(&mut config, &old);
+    }
+    // A compose service's `command:` is its author's, not the image's, so it stays.
+    // Nothing else in the panel sets one outside the catalogue.
+    let compose_cmd = config
+        .labels
+        .as_ref()
+        .filter(|l| l.contains_key("dockpanel.compose.service"))
+        .and(config.cmd.take());
 
     // Pull the new image. create_image's stream may emit non-fatal warnings, so verify the
     // image exists locally afterwards rather than trusting the stream's per-chunk results.
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: new_image,
-            ..Default::default()
-        }),
-        None,
-        registry_credentials_for(new_image),
-    );
-    let mut last_err: Option<String> = None;
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            last_err = Some(e.to_string());
-        }
-    }
+    let last_err = pull_image(&docker, new_image, registry_credentials_for(new_image)).await;
     if docker.inspect_image(new_image).await.is_err() {
         return Err(format!(
             "{IMAGE_PULL_FAILED} '{new_image}': {}",
@@ -5737,9 +5964,10 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
-    // Recreate with the SAME hardening/networking/limits/labels/env, only the image changes.
+    // Recreate with the SAME hardening/networking/limits and everything asked for.
     let new_config = Config {
         image: Some(new_image.to_string()),
         env: if env_list.is_empty() { None } else { Some(env_list) },
@@ -5747,7 +5975,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         labels: config.labels,
         host_config: Some(host_config),
         networking_config,
-        cmd: catalogue_cmd,
+        cmd: catalogue_cmd.or(compose_cmd),
         ..Default::default()
     };
 
@@ -5945,7 +6173,7 @@ pub async fn update_env(
         Some(bollard::models::ContainerStateStatusEnum::RUNNING)
     );
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5965,6 +6193,13 @@ pub async fn update_env(
             kept.len(),
             kept.join(", ")
         );
+    }
+
+    // The editor was shown the image's variables beside the operator's, and sends
+    // both back.
+    if let Some(old) = image_config(&docker, info.image.as_deref(), &name).await {
+        drop_image_env(&mut env_list, &old, &declared_env_names(config.labels.as_ref()));
+        drop_image_defaults(&mut config, &old);
     }
 
     // Stop, migrate anything living in the writable layer, then remove.
@@ -6006,6 +6241,7 @@ pub async fn update_env(
         .await
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     // Recreate with new env
@@ -6092,34 +6328,32 @@ pub async fn remove_app(container_id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// `minio/minio`'s default `CMD` is `["minio"]`, which prints usage and exits
-    /// 0 — so the container restarts forever at `ExitCode: 0` rather than serving
-    /// (issue #101). Verified against the image s339: without these arguments the
-    /// container reached `restarting` with 7 restarts and exit 0; with them it ran
-    /// with 0 restarts and answered 200 on both the S3 port and the console.
+    /// A withdrawn template is gone from the deploy form and nowhere else: an app already
+    /// running from it must still get its command and keep its data when it is recreated.
     #[test]
-    fn minio_overrides_a_cmd_that_would_exit_instead_of_serving() {
-        let cmd = template_cmd("minio").expect("minio must carry startup arguments");
-        assert_eq!(cmd, vec!["server", "/data", "--console-address", ":9001"]);
-
-        // The served path must be the one the template persists, or the container
-        // comes up healthy and silently loses every object on restart.
-        let minio = TEMPLATES
-            .iter()
-            .find(|t| t.id == "minio")
-            .expect("the minio template must exist");
-        assert!(
-            minio.volumes.contains(&"/data"),
-            "minio serves /data but persists {:?}",
-            minio.volumes
+    fn a_retired_template_is_still_recreated_as_before() {
+        assert_eq!(
+            template_cmd("minio").expect("minio must carry startup arguments"),
+            vec!["server", "/data", "--console-address", ":9001"]
         );
+        assert_eq!(non_catalogue_volumes("minio"), ["/data"]);
+        assert_eq!(non_catalogue_volumes("keydb"), ["/data"]);
+        assert_eq!(non_catalogue_volumes("focalboard"), ["/opt/focalboard/data"]);
+        assert!(template_cmd("keydb").is_none());
+        for r in RETIRED_TEMPLATES {
+            assert!(
+                TEMPLATES.iter().all(|t| t.id != r.id),
+                "'{}' is both retired and in the catalogue",
+                r.id
+            );
+        }
     }
 
     /// Absence is the default for an image whose entrypoint already serves — but
     /// absence is NOT proof that a template is fine.
     ///
-    /// ⚠ **MinIO is not the only template in this class.** A catalogue audit found
-    /// at least seven more whose image cannot come up as shipped, verified from
+    /// ⚠ **MinIO (now retired) was not the only template in this class.** A catalogue
+    /// audit found at least seven more whose image cannot come up as shipped, verified from
     /// their image config: `cloudflared` (Cmd `["version"]` — prints a version and
     /// exits, every time, while the template collects a TUNNEL_TOKEN it has no way
     /// to use), `ntfy`, `trivy` and `surrealdb` (multi-command CLI entrypoints with
@@ -6131,8 +6365,8 @@ mod tests {
     /// reported, reproduced and fixed; the rest are unfixed" — had been false for
     /// several releases when it was finally noticed.** Four of the seven
     /// (`cloudflared`, `ntfy`, `trivy`, `keycloak`) carry start commands in the
-    /// table above and have for some time. The three genuinely still without one
-    /// are `surrealdb`, `authentik` and `vllm`, and §6 of
+    /// table above and have for some time, as does `surrealdb`. The two genuinely
+    /// still without one are `authentik` and `vllm`, and §6 of
     /// `app-template-images-pin-e2e.sh` explains for each why a command is the
     /// wrong instrument rather than a missing one. A comment stating what is and
     /// is not fixed is a specification, and this one went on being read as current
@@ -6276,6 +6510,27 @@ mod tests {
     }
 
     #[test]
+    fn ghost_deployed_without_mail_does_not_ask_for_an_emailed_sign_in_code() {
+        let t = template_by_id("ghost");
+        let out = merge_deploy_env(t.env_vars, &env(&[]), &[]);
+        assert!(
+            out.contains(&"security__staffDeviceVerification=false".to_string()),
+            "{out:?}"
+        );
+
+        // An operator with a mail server turns the check back on.
+        let on = merge_deploy_env(
+            t.env_vars,
+            &env(&[("security__staffDeviceVerification", "true")]),
+            &[],
+        );
+        assert!(
+            on.contains(&"security__staffDeviceVerification=true".to_string()),
+            "{on:?}"
+        );
+    }
+
+    #[test]
     fn no_domain_means_no_derivation_and_the_catalogue_default_still_stands() {
         // A deploy without a domain is reachable only on localhost, so the
         // localhost defaults are correct there and must survive untouched.
@@ -6350,6 +6605,18 @@ mod tests {
         let hosts: Vec<_> = out.iter().filter(|e| e.starts_with("N8N_HOST=")).collect();
         assert_eq!(hosts.len(), 1, "{out:?}");
         assert_eq!(hosts[0], "N8N_HOST=manual.example.com");
+    }
+
+    #[test]
+    fn temporal_asks_for_a_database_the_image_will_create() {
+        // auto-setup.sh creates DBNAME (default "temporal") only when it differs from
+        // POSTGRES_USER. With both at "temporal" nothing creates it on a real server
+        // and the container restarts forever.
+        let t = template_by_id("temporal");
+        let default_of = |name: &str| t.env_vars.iter().find(|e| e.name == name).map(|e| e.default);
+        let database = default_of("DBNAME").expect("DBNAME must be set, or the image uses \"temporal\"");
+        assert!(!database.is_empty());
+        assert_ne!(Some(database), default_of("POSTGRES_USER"));
     }
 
     #[test]
@@ -6717,6 +6984,137 @@ mod tests {
                  UPDATE_TEMPLATE_CATALOGUE=1 cargo test -p dockpanel-agent catalogue"
             );
         }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn labels(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn pg16_image() -> ImageConfig {
+        ImageConfig {
+            env: Some(strings(&["PATH=/usr/bin:/usr/lib/postgresql/16/bin", "PG_MAJOR=16", "PGDATA=/data"])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            working_dir: Some(String::new()),
+            labels: Some(labels(&[("org.opencontainers.image.version", "16")])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_recreate_leaves_the_images_own_values_to_the_next_image() {
+        let mut config = ContainerConfig {
+            env: Some(strings(&[
+                "PATH=/usr/bin:/usr/lib/postgresql/16/bin",
+                "PG_MAJOR=16",
+                "PGDATA=/data",
+                "POSTGRES_PASSWORD=x",
+                "TZ=UTC",
+            ])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            working_dir: Some(String::new()),
+            labels: Some(labels(&[
+                ("org.opencontainers.image.version", "16"),
+                ("dockpanel.managed", "true"),
+            ])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.env, Some(strings(&["POSTGRES_PASSWORD=x", "TZ=UTC"])));
+        assert_eq!((config.entrypoint, config.cmd, config.working_dir), (None, None, None));
+        assert_eq!(config.labels, Some(labels(&[("dockpanel.managed", "true")])));
+    }
+
+    #[test]
+    fn a_recreate_keeps_what_was_asked_for() {
+        let mut config = ContainerConfig {
+            // PGDATA equals the image's, and is kept because the deploy recorded it.
+            env: Some(strings(&["PATH=/opt/bin", "PG_MAJOR=16", "PGDATA=/data"])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres", "-c", "max_connections=200"])),
+            working_dir: Some("/srv".to_string()),
+            labels: Some(labels(&[(DECLARED_ENV_LABEL, "PGDATA")])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.env, Some(strings(&["PATH=/opt/bin", "PGDATA=/data"])));
+        assert_eq!(config.entrypoint, None);
+        assert_eq!(config.cmd, Some(strings(&["postgres", "-c", "max_connections=200"])));
+        assert_eq!(config.working_dir, Some("/srv".to_string()));
+
+        // An overridden entrypoint keeps the command even when it matches the image's.
+        let mut config = ContainerConfig {
+            entrypoint: Some(strings(&["/wrapper.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.entrypoint, Some(strings(&["/wrapper.sh"])));
+        assert_eq!(config.cmd, Some(strings(&["postgres"])));
+    }
+
+    /// Every door that recreates a container, on the local daemon. Run with:
+    ///   cargo test -p dockpanel-agent version_change_takes -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "creates real containers from postgres:16 and postgres:17"]
+    async fn version_change_takes_the_new_images_environment() {
+        let docker = Docker::connect_with_unix_defaults().expect("docker");
+        let name = "dockpanel-test-recreate";
+        let env = strings(&["POSTGRES_PASSWORD=x"]);
+        let config = Config {
+            image: Some("postgres:16".to_string()),
+            env: Some(env.clone()),
+            // In place of the image's VOLUME, so no anonymous volume is left behind.
+            host_config: Some(bollard::service::HostConfig {
+                tmpfs: Some(labels(&[("/var/lib/postgresql/data", "")])),
+                ..Default::default()
+            }),
+            labels: Some(labels(&[
+                ("dockpanel.managed", "true"),
+                (DECLARED_ENV_LABEL, &declared_env_label(&env)),
+            ])),
+            ..Default::default()
+        };
+        let old = docker
+            .create_container(Some(CreateContainerOptions { name, platform: None }), config)
+            .await
+            .expect("create");
+        docker
+            .start_container(&old.id, None::<StartContainerOptions<String>>)
+            .await
+            .expect("start");
+
+        // The editor sends back everything it was shown, the image's variables included.
+        let mut edited: HashMap<String, String> =
+            get_app_env(&old.id).await.expect("env").into_iter().collect();
+        edited.insert("EXTRA".to_string(), "1".to_string());
+        let id = update_env(&old.id, edited).await.expect("edit env");
+        let id = change_container_image(&id, "postgres:17").await.expect("change");
+        let new_id = update_app(&id).await.expect("update").container_id;
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let info = docker.inspect_container(&new_id, None).await.expect("inspect");
+        docker
+            .remove_container(
+                &new_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove");
+
+        let env = info.config.expect("config").env.expect("env");
+        assert!(env.contains(&"PG_MAJOR=17".to_string()), "{env:?}");
+        assert!(env.contains(&"POSTGRES_PASSWORD=x".to_string()), "{env:?}");
+        assert!(env.contains(&"EXTRA=1".to_string()), "{env:?}");
+        assert_eq!(info.state.and_then(|s| s.running), Some(true));
     }
 
     /// Hits the local Docker daemon and the two images the fix was proven on, so
@@ -7548,6 +7946,75 @@ mod tests {
         Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
     }
 
+    /// A registry that refuses the first `refusals` pulls with `message`, then serves.
+    async fn daemon_with_a_rate_limit(
+        refusals: usize,
+        message: &'static str,
+    ) -> (Docker, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pulls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = pulls.clone();
+        let app = axum::Router::new().fallback(move || {
+            let seen = seen.clone();
+            async move {
+                if seen.fetch_add(1, Ordering::SeqCst) < refusals {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "message": message })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "status": "Pull complete" })),
+                    )
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let docker = Docker::connect_with_http(&addr.to_string(), 5, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+        (docker, pulls)
+    }
+
+    const LIMITED: &str =
+        "error from registry: retry-after: 368.416µs, allowed: 44000/minute";
+
+    #[tokio::test]
+    async fn a_rate_limited_pull_is_tried_again() {
+        let (docker, pulls) = daemon_with_a_rate_limit(2, LIMITED).await;
+        assert_eq!(pull_image(&docker, "lscr.io/linuxserver/x:1", None).await, None);
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_asks_for_no_wait_is_reported_at_once() {
+        for message in [
+            "manifest unknown",
+            "toomanyrequests: You have reached your pull rate limit",
+            "error from registry: retry-after: 6h0m0s, allowed: 100/21600s",
+        ] {
+            let (docker, pulls) = daemon_with_a_rate_limit(1, message).await;
+            let why = pull_image(&docker, "lscr.io/linuxserver/x:1", None).await;
+            assert!(why.is_some_and(|w| w.contains(message)));
+            assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn the_wait_doubles_from_a_second_and_ends() {
+        let secs = std::time::Duration::from_secs;
+        let waits: Vec<_> = (0..6).map(|n| pull_retry_wait(LIMITED, n)).collect();
+        assert_eq!(
+            waits,
+            [Some(secs(1)), Some(secs(2)), Some(secs(4)), Some(secs(8)), Some(secs(16)), None]
+        );
+        assert_eq!(pull_retry_wait("retry-after: 45s, allowed: 1/m", 0), Some(secs(45)));
+        assert_eq!(retry_after_in("retry-after: 1m30.5s"), Some(secs(90) + std::time::Duration::from_millis(500)));
+        assert_eq!(retry_after_in("retry-after: soon"), None);
+    }
+
     #[tokio::test]
     async fn a_failed_pull_says_why_instead_of_no_such_image() {
         let docker = daemon_that_cannot_pull(false).await;
@@ -7556,6 +8023,41 @@ mod tests {
             .expect_err("nothing to deploy from");
         assert!(err.starts_with(IMAGE_PULL_FAILED), "{err}");
         assert!(err.contains("lscr.io/linuxserver/x:1"), "{err}");
+        assert!(err.contains("toomanyrequests"), "{err}");
+    }
+
+    /// A daemon that accepts the pull and fails part way through it, which is how a
+    /// rate limit or a dropped registry connection on a layer arrives.
+    async fn daemon_that_fails_mid_pull() -> Docker {
+        use axum::{http::{StatusCode, Uri}, response::IntoResponse, Json, Router};
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            match uri.path() {
+                "/images/create" => concat!(
+                    r#"{"status":"Pulling fs layer","id":"a1"}"#,
+                    "\r\n",
+                    r#"{"errorDetail":{"message":"toomanyrequests: rate limit"},"error":"toomanyrequests: rate limit"}"#,
+                    "\r\n",
+                )
+                .into_response(),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "message": "No such image" })),
+                )
+                    .into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_fails_part_way_says_why() {
+        let docker = daemon_that_fails_mid_pull().await;
+        let err = pull_for_create(&docker, "lscr.io/linuxserver/x:1", None)
+            .await
+            .expect_err("nothing to deploy from");
         assert!(err.contains("toomanyrequests"), "{err}");
     }
 
@@ -7646,6 +8148,59 @@ mod tests {
     /// is reclassified automatically and no list has to be maintained.
     fn census_needs_operator_input(t: &AppTemplateDef) -> bool {
         t.env_vars.iter().any(|e| e.required && e.default.is_empty())
+    }
+
+    /// Did the deploy fail because the registry would not hand over the image?
+    ///
+    /// Judged for every template, ahead of both exclusion rules: no operator value and no
+    /// recorded defect can make a missing image appear. MinIO's repository was deleted and
+    /// the census stayed green, reporting the refusal as `unjudged` because the template
+    /// asks for a password.
+    fn census_image_unpullable(outcome: &Result<(), String>) -> bool {
+        matches!(outcome, Err(e) if e.contains(IMAGE_PULL_FAILED))
+    }
+
+    #[test]
+    fn a_missing_image_is_not_excused_by_what_the_template_asks_for() {
+        let gone = Err(format!("deploy refused: {IMAGE_PULL_FAILED} 'a/b:1': 404"));
+        assert!(census_image_unpullable(&gone));
+        assert!(!census_image_unpullable(&Err("container is restarting".into())));
+        assert!(!census_image_unpullable(&Ok(())));
+    }
+
+    /// Real values for required fields, from `TEMPLATE_CENSUS_ENV_FILE`: one
+    /// `template NAME=value` per line. With databases standing next to it the census can
+    /// judge a template it could otherwise only report on.
+    fn census_supplied_env(text: &str, template_id: &str) -> HashMap<String, String> {
+        text.lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .filter(|(id, _)| *id == template_id)
+            .filter_map(|(_, pair)| pair.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// Is a value only a human can give still missing? Judged only when none is: with one
+    /// real value and one invented, a failure says nothing.
+    fn census_still_needs_input(t: &AppTemplateDef, supplied: &HashMap<String, String>) -> bool {
+        t.env_vars
+            .iter()
+            .any(|e| e.required && e.default.is_empty() && !supplied.contains_key(e.name))
+    }
+
+    #[test]
+    fn a_template_is_judged_only_when_every_required_value_is_real() {
+        let t = template_by_id("typebot");
+        let file = "typebot DATABASE_URL=postgres://u:p@h/db\nother NEXTAUTH_URL=x\n\
+                    typebot NEXTAUTH_URL=http://h:1/?a=b";
+        let some = census_supplied_env(file, "typebot");
+        assert_eq!(some["NEXTAUTH_URL"], "http://h:1/?a=b");
+        assert!(census_still_needs_input(t, &some));
+        let all = census_supplied_env(
+            &format!("{file}\ntypebot ENCRYPTION_SECRET=s\ntypebot NEXT_PUBLIC_VIEWER_URL=http://h:1"),
+            "typebot",
+        );
+        assert!(!census_still_needs_input(t, &all));
     }
 
     /// Templates that genuinely do NOT work, are not fixed, and are recorded here
@@ -7918,6 +8473,11 @@ mod tests {
             TEMPLATES.len()
         );
 
+        let supplied_file = std::env::var("TEMPLATE_CENSUS_ENV_FILE")
+            .ok()
+            .map(|path| std::fs::read_to_string(&path).expect("TEMPLATE_CENSUS_ENV_FILE is readable"))
+            .unwrap_or_default();
+
         let docker = Docker::connect_with_local_defaults().expect("a Docker daemon");
         let mut broken: Vec<String> = Vec::new();
         let mut unexpectedly_fine: Vec<String> = Vec::new();
@@ -7933,6 +8493,8 @@ mod tests {
                     env.insert(ev.name.to_string(), census_synthetic_value(ev.name, port));
                 }
             }
+            let supplied = census_supplied_env(&supplied_file, t.id);
+            env.extend(supplied.clone());
 
             // Leave nothing behind from an interrupted earlier run.
             let _ = remove_app(&format!("{CONTAINER_NAME_PREFIX}{name}")).await;
@@ -8037,10 +8599,16 @@ mod tests {
                 }
             }
 
-            // The derived rule first: a template the operator must configure is one
+            if let (true, Err(e)) = (census_image_unpullable(&outcome), &outcome) {
+                println!("  BROKEN  {} — {e}", t.id);
+                broken.push(format!("{} — {e}", t.id));
+                continue;
+            }
+
+            // The derived rule next: a template the operator must configure is one
             // this run cannot judge in EITHER direction, so it is reported and
             // never asserted on.
-            if census_needs_operator_input(t) {
+            if census_still_needs_input(t, &supplied) {
                 match outcome {
                     Ok(()) => println!("  unjudged {} (serves anyway on a synthetic value)", t.id),
                     Err(e) => println!("  unjudged {} (needs operator input; {e})", t.id),
@@ -8208,7 +8776,7 @@ mod tests {
     fn generated_env_gives_homarr_its_own_hex_key() {
         let make = || {
             let mut env = Vec::new();
-            add_generated_env("homarr", &mut env);
+            add_catalogue_env("homarr", &mut env);
             env
         };
         let (first, second) = (make(), make());
@@ -8224,16 +8792,100 @@ mod tests {
     #[test]
     fn generated_env_keeps_the_operators_value_and_skips_other_templates() {
         let mut env = vec!["SECRET_ENCRYPTION_KEY=mine".to_string()];
-        add_generated_env("homarr", &mut env);
+        add_catalogue_env("homarr", &mut env);
         assert_eq!(env, ["SECRET_ENCRYPTION_KEY=mine"]);
 
         let mut other = Vec::new();
-        add_generated_env("ghost", &mut other);
+        add_catalogue_env("ghost", &mut other);
         assert!(other.is_empty());
 
-        for (id, _) in TEMPLATE_GENERATED_HEX_ENV {
+        let generated = TEMPLATE_GENERATED_HEX_ENV.iter().map(|(id, _)| id);
+        for id in generated.chain(TEMPLATE_FIXED_ENV.iter().map(|(id, ..)| id)) {
             assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
         }
+    }
+
+    /// A fixed variable that names a path exists to move data off the container's own
+    /// layer, so the path must lie in a volume the template declares.
+    #[test]
+    fn a_fixed_data_path_lies_inside_a_template_volume() {
+        for (id, name, value) in TEMPLATE_FIXED_ENV.iter().filter(|(_, _, v)| v.starts_with('/')) {
+            let inside = template_by_id(id)
+                .volumes
+                .iter()
+                .any(|vol| std::path::Path::new(value).starts_with(vol));
+            assert!(inside, "{id}: {name}={value} is outside the template's volumes");
+        }
+    }
+
+    /// Mailpit's default database is a temporary file, discarded with the container.
+    #[test]
+    fn mailpit_keeps_its_messages_in_its_volume() {
+        let mut env = Vec::new();
+        add_catalogue_env("mailpit", &mut env);
+        assert_eq!(env, ["MP_DATABASE=/data/mailpit.db"]);
+        assert_eq!(template_by_id("mailpit").volumes, ["/data"]);
+    }
+
+    /// The builder answers 500 without a viewer URL, and nobody can sign in without an
+    /// auth provider. Email is the one that needs no third-party account.
+    #[test]
+    fn typebot_asks_for_what_it_needs_to_be_signed_in_to() {
+        let vars = template_by_id("typebot").env_vars;
+        let var = |name: &str| vars.iter().find(|v| v.name == name);
+        assert!(var("NEXT_PUBLIC_VIEWER_URL").is_some_and(|v| v.required));
+        for name in ["SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "NEXT_PUBLIC_SMTP_FROM"] {
+            assert!(var(name).is_some_and(|v| !v.required && v.default.is_empty()), "{name}");
+        }
+        assert!(var("SMTP_PASSWORD").is_some_and(|v| v.secret));
+    }
+
+    /// pgAdmin 9 moves to 8080 under `no-new-privileges`; the published port is 80.
+    #[test]
+    fn pgadmin_listens_on_the_port_the_template_publishes() {
+        let port = template_by_id("pgadmin").container_port.trim_end_matches("/tcp");
+        let mut env = Vec::new();
+        add_catalogue_env("pgadmin", &mut env);
+        assert_eq!(env, [format!("PGADMIN_LISTEN_PORT={port}")]);
+    }
+
+    /// An app recreated on a newer image gets what that image newly demands, and keeps
+    /// every value it already had.
+    #[test]
+    fn a_recreate_fills_only_what_the_template_needs_and_the_app_lacks() {
+        let labels = HashMap::from([("dockpanel.app.template".to_string(), "redash".to_string())]);
+        let mut env = vec!["REDASH_SECRET_KEY=mine".to_string()];
+        add_catalogue_env_for(Some(&labels), &mut env);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[0], "REDASH_SECRET_KEY=mine");
+        assert!(env[1].starts_with("REDASH_COOKIE_SECRET="), "{env:?}");
+
+        let once = env.clone();
+        add_catalogue_env_for(Some(&labels), &mut env);
+        assert_eq!(env, once, "a second recreate must not roll the secret");
+
+        let mut unlabelled = Vec::new();
+        add_catalogue_env_for(None, &mut unlabelled);
+        assert!(unlabelled.is_empty());
+    }
+
+    /// Outline rejects a SECRET_KEY that is not 64 hex characters, which the deploy
+    /// form cannot generate.
+    #[test]
+    fn outline_left_alone_gets_both_of_its_secrets() {
+        let t = template_by_id("outline");
+        let mut env = merge_deploy_env(t.env_vars, &HashMap::new(), &[]);
+        add_catalogue_env("outline", &mut env);
+        for name in ["SECRET_KEY", "UTILS_SECRET"] {
+            let value = env
+                .iter()
+                .find_map(|e| e.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} missing: {env:?}"));
+            assert_eq!(value.len(), 64);
+            assert!(value.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert!(env.contains(&"PGSSLMODE=disable".to_string()), "{env:?}");
+        assert!(env.contains(&"FILE_STORAGE=local".to_string()), "{env:?}");
     }
 
     #[test]

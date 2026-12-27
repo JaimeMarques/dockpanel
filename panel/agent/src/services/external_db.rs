@@ -623,35 +623,21 @@ pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
     if has_native_client_for_target(t) {
         return Ok(());
     }
-    use bollard::image::CreateImageOptions;
-    use tokio_stream::StreamExt;
     let image = client_image(t);
     let docker = bollard::Docker::connect_with_local_defaults()
         .map_err(|e| format!("Docker connect failed: {e}"))?;
     if docker.inspect_image(&image).await.is_ok() {
         return Ok(());
     }
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image.as_str(),
-            ..Default::default()
-        }),
-        None,
-        None,
-    );
-    let drain = async {
-        while let Some(r) = pull.next().await {
-            if let Err(e) = r {
-                return Err(format!("Could not pull the {image} client image: {e}"));
-            }
-        }
-        Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(PULL_TIMEOUT_SECS), drain)
+    let pull = crate::services::docker_apps::pull_image(&docker, &image, None);
+    match tokio::time::timeout(Duration::from_secs(PULL_TIMEOUT_SECS), pull)
         .await
         .map_err(|_| {
             format!("Pulling the {image} client image took longer than {PULL_TIMEOUT_SECS}s")
-        })?
+        })? {
+        Some(why) => Err(format!("Could not pull the {image} client image: {why}")),
+        None => Ok(()),
+    }
 }
 
 #[derive(Default)]

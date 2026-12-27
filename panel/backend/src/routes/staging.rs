@@ -364,20 +364,15 @@ pub async fn create(
         "UPDATE sites SET status = 'error', updated_at = NOW() WHERE id = $1 RETURNING *"
     };
 
-    let mut updated: Site = sqlx::query_as(update_sql)
+    let updated: Site = sqlx::query_as(update_sql)
         .bind(staging.id)
         .fetch_one(&state.db)
         .await
         .map_err(|e| internal_error("create staging", e))?;
 
-    if updated.status == "active" {
-        match crate::routes::sites::auto_provision_site_account(&state.db, &agent, &updated).await {
-            Ok(isolated) => updated = isolated,
-            Err(e) => tracing::warn!(
-                "Could not auto-provision isolated account for staging {staging_domain}: {e}"
-            ),
-        }
-    }
+    // After the clone, so the account is handed the files too (GH #246).
+    let updated =
+        crate::routes::sites::own_account_for_new_site(&state, &agent, updated).await;
 
     tracing::info!(
         "Staging created: {} → {} ({})",
@@ -604,6 +599,9 @@ pub async fn destroy(
     // record of what should have been deleted disappears along with the wrong directory.
     let agent =
         crate::helpers::agent_for_site_server(&state, staging.server_id, &staging.domain).await?;
+
+    // Its own account goes first, as for any site.
+    crate::routes::sites::remove_site_account(&state, &agent, &staging).await;
 
     // Remove nginx config
     let agent_path = format!("/nginx/sites/{}", staging.domain);

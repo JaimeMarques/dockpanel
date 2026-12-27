@@ -463,20 +463,77 @@ pub fn patch_static_vhost(body: &str) -> Option<String> {
 /// so one unrelated broken vhost would otherwise make this revert edits it made
 /// correctly and blame itself for a fault it did not cause.
 pub async fn retrofit_static_denies() {
-    let dir = std::path::Path::new(sites_dir());
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    retrofit_vhosts(
+        &[sites_dir()],
+        |body, _| patch_static_vhost(body),
+        "static-vhost deny",
+    )
+    .await;
+}
 
-    let mut candidates: Vec<(std::path::PathBuf, String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("conf") {
-            continue;
+/// The site folder behind a `root` line that serves `domain`'s own files.
+fn served_site_dir<'a>(line: &'a str, domain: &str) -> Option<&'a str> {
+    let root = line.trim().strip_prefix("root ")?.strip_suffix(';')?.trim();
+    let site = root.strip_suffix("/public").or_else(|| root.strip_suffix("/pub"))?;
+    (site.strip_prefix("/var/www/") == Some(domain)).then_some(site)
+}
+
+/// Add the templates' symlink refusal to a vhost written before they had it.
+/// `None` when nothing is missing, or when the file already states its own
+/// `disable_symlinks`.
+pub fn patch_symlink_guard(body: &str, domain: &str) -> Option<String> {
+    if body.lines().any(|line| line.trim_start().starts_with("disable_symlinks ")) {
+        return None;
+    }
+    let mut patched = String::with_capacity(body.len() + 128);
+    let mut changed = false;
+    for line in body.split_inclusive('\n') {
+        patched.push_str(line);
+        if let Some(site) = served_site_dir(line, domain) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if !line.ends_with('\n') {
+                patched.push('\n');
+            }
+            patched.push_str(&format!("{indent}disable_symlinks if_not_owner from={site};\n"));
+            changed = true;
         }
-        if path.file_name().and_then(|n| n.to_str()) == Some("dockpanel-panel.conf") {
+    }
+    changed.then_some(patched)
+}
+
+/// Retrofit [`patch_symlink_guard`] onto site vhosts already on disk. Without it
+/// a site keeps serving, through a link its own user made, a file that user
+/// cannot read (measured: another site's file, 200), until something re-renders
+/// its vhost. A disabled site's parked vhost comes back as it was, so it is
+/// patched too.
+pub async fn retrofit_symlink_guard() {
+    let uses_sites_enabled = std::path::Path::new("/etc/nginx/sites-enabled").is_dir();
+    let mut dirs = vec![sites_dir_for(uses_sites_enabled)];
+    let parked = parked_dir_for(uses_sites_enabled);
+    if !dirs.contains(&parked) {
+        dirs.push(parked);
+    }
+    retrofit_vhosts(&dirs, patch_symlink_guard, "symlink guard").await;
+}
+
+/// Rewrite the site vhosts `patch` has something to add to, keeping the result
+/// only if `nginx -t` accepts it.
+async fn retrofit_vhosts(dirs: &[&str], patch: fn(&str, &str) -> Option<String>, what: &str) {
+    let mut candidates: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+    for entry in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(domain) = name
+            .strip_suffix(".conf")
+            .or_else(|| name.strip_suffix(".conf.disabled"))
+        else {
+            continue;
+        };
+        if name == "dockpanel-panel.conf" {
             continue;
         }
         let Ok(body) = std::fs::read_to_string(&path) else { continue };
-        let Some(patched) = patch_static_vhost(&body) else { continue };
+        let Some(patched) = patch(&body, domain) else { continue };
         candidates.push((path, body, patched));
     }
 
@@ -489,7 +546,7 @@ pub async fn retrofit_static_denies() {
         Ok(out) if out.success => {}
         _ => {
             tracing::warn!(
-                "Skipping the static-vhost deny retrofit on {} vhost(s): nginx -t already fails, \
+                "Skipping the {what} retrofit on {} vhost(s): nginx -t already fails, \
                  so a post-edit check could not tell my change from the existing fault",
                 candidates.len()
             );
@@ -499,7 +556,7 @@ pub async fn retrofit_static_denies() {
 
     let mut written: Vec<(std::path::PathBuf, String)> = Vec::new();
     for (path, previous, patched) in &candidates {
-        let tmp = path.with_extension("conf.retrofit");
+        let tmp = std::path::PathBuf::from(format!("{}.retrofit", path.display()));
         if std::fs::write(&tmp, patched)
             .and_then(|_| std::fs::rename(&tmp, path))
             .is_ok()
@@ -507,7 +564,7 @@ pub async fn retrofit_static_denies() {
             written.push((path.clone(), previous.clone()));
         } else {
             std::fs::remove_file(&tmp).ok();
-            tracing::warn!("Could not retrofit denies onto {}", path.display());
+            tracing::warn!("Could not retrofit the {what} onto {}", path.display());
         }
     }
     if written.is_empty() {
@@ -521,7 +578,7 @@ pub async fn retrofit_static_denies() {
                 .map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().to_string())
                 .collect();
             tracing::info!(
-                "Retrofitted dotfile/.php denies onto {} static vhost(s): {}",
+                "Retrofitted the {what} onto {} vhost(s): {}",
                 written.len(),
                 names.join(", ")
             );
@@ -532,7 +589,7 @@ pub async fn retrofit_static_denies() {
                 restore_or_remove(&path.to_string_lossy(), Some(previous));
             }
             tracing::error!(
-                "nginx -t rejected the static-vhost deny retrofit — all {} file(s) reverted, \
+                "nginx -t rejected the {what} retrofit — all {} file(s) reverted, \
                  sites untouched",
                 written.len()
             );
@@ -965,6 +1022,13 @@ fn vhost_php_socket(vhost: &str) -> Option<String> {
         let socket = line.trim().strip_prefix("fastcgi_pass ")?.strip_suffix(';')?.trim();
         socket.starts_with("unix:").then(|| socket.to_string())
     })
+}
+
+/// Whether `vhost` sends `domain`'s PHP to a pool other than the site's own.
+pub fn runs_in_shared_php_pool(domain: &str, vhost: &str) -> bool {
+    let own = format!("{}.sock", crate::services::fpm_pools::pool_name(domain));
+    vhost_php_socket(vhost)
+        .is_some_and(|s| !s.ends_with(&format!("-{own}")) && !s.ends_with(&format!("/{own}")))
 }
 
 /// The PHP socket a re-render must name for `domain` on THIS box.
@@ -1791,10 +1855,12 @@ pub async fn write_php_pool_config(
     // site's directory is re-chowned. `None` (every non-SFTP site, the common
     // case) keeps the original shared identity.
     let (user, group) = pool_owner.unwrap_or(("www-data", "www-data"));
-    // The socket is nginx's way in, so it stays the web user's whoever the
-    // workers run as. Owned by an SFTP account it answered every request with
-    // 502 from the first full restart on (a reload keeps the old socket).
-    let (listen_owner, listen_group) = crate::services::host_env::php_site_owner();
+    // The socket is nginx's way in, so it is nginx's whoever the workers run
+    // as. Owned by a site's account it answered every request with 502 from the
+    // first full restart on (a reload keeps the old socket). On the RHEL family
+    // it must not be `apache`'s either: that is the shared pool, whose PHP could
+    // then talk FastCGI to this pool and run code as this site (GH #246).
+    let (listen_owner, listen_group) = crate::services::host_env::nginx_owner();
 
     let config = format!(
         r#"[{pool_name}]
@@ -1836,63 +1902,62 @@ php_admin_value[max_execution_time] = 300
     Ok(Some(socket))
 }
 
-/// A pool written before the socket was split from the workers' user, rewritten
-/// so nginx can connect. `None` when the pool needs no change.
-fn pool_with_reachable_socket(config: &str, owner: &str, group: &str) -> Option<String> {
-    let sftp_socket = |line: &str| line.starts_with("listen.owner = sftp");
-    if !config.lines().any(sftp_socket) {
+/// A site account's pool whose socket is not nginx's, rewritten so it is.
+/// `None` when the pool needs no change, and always for a shared-user pool.
+fn pool_with_nginx_socket(config: &str, owner: &str, group: &str) -> Option<String> {
+    if !config.lines().any(|line| line.starts_with("user = sftp")) {
         return None;
     }
-    Some(
-        config
-            .lines()
-            .map(|line| {
-                if line.starts_with("listen.owner = ") {
-                    format!("listen.owner = {owner}\n")
-                } else if line.starts_with("listen.group = ") {
-                    format!("listen.group = {group}\n")
-                } else {
-                    format!("{line}\n")
-                }
-            })
-            .collect(),
-    )
+    let repaired: String = config
+        .lines()
+        .map(|line| {
+            if line.starts_with("listen.owner = ") {
+                format!("listen.owner = {owner}\n")
+            } else if line.starts_with("listen.group = ") {
+                format!("listen.group = {group}\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    (repaired != config).then_some(repaired)
 }
 
-/// Repair SFTP sites' pools at agent start, which is how the fix reaches an
-/// existing install. A changed pool needs a full restart: a reload keeps the
-/// socket it already has.
+/// Repair site accounts' pools at agent start, which is how a socket fix
+/// reaches an existing install: a socket owned by the account itself (nginx got
+/// 502), or on the RHEL family by `apache` (the shared pool could use it). A
+/// changed pool needs a full restart: a reload keeps the socket it already has.
 pub async fn heal_sftp_pool_sockets() {
-    let (owner, group) = crate::services::host_env::php_site_owner();
-    let Ok(versions) = std::fs::read_dir("/etc/php") else {
-        return;
-    };
-    for version in versions.flatten() {
-        let Ok(pools) = std::fs::read_dir(version.path().join("fpm/pool.d")) else {
+    use crate::services::fpm_pools::{self, Family};
+    let (owner, group) = crate::services::host_env::nginx_owner();
+    for layout in fpm_pools::layouts().await {
+        let Ok(pools) = std::fs::read_dir(&layout.dir) else {
             continue;
         };
         let mut changed = false;
         for pool in pools.flatten() {
-            let path = pool.path();
+            let path = pool.path().to_string_lossy().into_owned();
             let Ok(config) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if let Some(repaired) = pool_with_reachable_socket(&config, owner, group) {
-                match std::fs::write(&path, repaired) {
+            if let Some(repaired) = pool_with_nginx_socket(&config, owner, group) {
+                match fpm_pools::write(&path, &repaired).await {
                     Ok(()) => changed = true,
-                    Err(e) => tracing::warn!("Could not repair {}: {e}", path.display()),
+                    Err(e) => tracing::warn!("Could not repair {path}: {e}"),
                 }
             }
         }
         if changed {
-            let version = version.file_name().to_string_lossy().into_owned();
-            let service = crate::services::pkg::php_fpm_unit_for(&version).await;
+            let service = match layout.family {
+                Family::SystemRpm => "php-fpm".to_string(),
+                _ => crate::services::pkg::php_fpm_unit_for(&layout.version).await,
+            };
             match safe_command("systemctl").args(["restart", &service]).output().await {
                 Ok(o) if o.status.success() => {
-                    tracing::info!("Repaired SFTP pool sockets and restarted {service}")
+                    tracing::info!("Repaired site pool sockets and restarted {service}")
                 }
                 Ok(o) => tracing::warn!(
-                    "Repaired SFTP pool sockets, but restarting {service} failed: {}",
+                    "Repaired site pool sockets, but restarting {service} failed: {}",
                     String::from_utf8_lossy(&o.stderr).trim()
                 ),
                 Err(e) => tracing::warn!("Could not restart {service}: {e}"),
@@ -2133,7 +2198,7 @@ fn prune_vhost_backups(dir: &std::path::Path) {
 
 #[cfg(test)]
 mod php_socket_tests {
-    use super::{vhost_php_socket, wire_php_version};
+    use super::{runs_in_shared_php_pool, vhost_php_socket, wire_php_version};
 
     #[test]
     fn only_the_wire_form_carries_a_version() {
@@ -2148,6 +2213,22 @@ mod php_socket_tests {
         let vhost = "server {\n    # fastcgi_pass unix:/old.sock;\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php-fpm/www.sock;\n    }\n}\n";
         assert_eq!(vhost_php_socket(vhost).as_deref(), Some("unix:/run/php-fpm/www.sock"));
         assert_eq!(vhost_php_socket("location / { proxy_pass http://127.0.0.1:80; }"), None);
+    }
+
+    #[test]
+    fn only_the_sites_own_socket_is_not_the_shared_pool() {
+        let pass = |s: &str| format!("    fastcgi_pass unix:{s};\n");
+        for own in [
+            "/run/php/php8.3-fpm-a_test.sock",
+            "/run/php-fpm/a_test.sock",
+            "/var/opt/remi/php83/run/php-fpm/a_test.sock",
+        ] {
+            assert!(!runs_in_shared_php_pool("a.test", &pass(own)), "{own}");
+        }
+        for shared in ["/run/php/php8.3-fpm.sock", "/run/php-fpm/www.sock", "/run/php-fpm/xa_test.sock"] {
+            assert!(runs_in_shared_php_pool("a.test", &pass(shared)), "{shared}");
+        }
+        assert!(!runs_in_shared_php_pool("a.test", "location / { try_files $uri =404; }"));
     }
 }
 
@@ -2316,6 +2397,41 @@ mod tests {
     // template fix does not reach a vhost already written, and the site that
     // most needs it — one switched from php to static — is exactly a vhost
     // already written.
+
+    /// Both templates state it once per server block that serves a site folder,
+    /// and a vhost from before them is brought to the same line.
+    #[test]
+    fn a_vhost_that_serves_a_site_refuses_a_foreign_link() {
+        for template in [
+            include_str!("../templates/nginx/http.conf"),
+            include_str!("../templates/nginx/https.conf"),
+        ] {
+            let guard = "disable_symlinks if_not_owner from={{ root }}/{{ domain }};";
+            assert_eq!(template.matches(guard).count(), 1);
+        }
+
+        let old = "server {\n    server_name a.example;\n    root /var/www/a.example/public;\n}\n";
+        let patched = patch_symlink_guard(old, "a.example").expect("a candidate");
+        assert_eq!(
+            patched,
+            "server {\n    server_name a.example;\n    root /var/www/a.example/public;\n    \
+             disable_symlinks if_not_owner from=/var/www/a.example;\n}\n"
+        );
+        assert!(patch_symlink_guard(&patched, "a.example").is_none(), "idempotent");
+
+        let magento = old.replace("/public;", "/pub;");
+        assert!(patch_symlink_guard(&magento, "a.example").is_some());
+        // Not a site's own folder: an operator's vhost, the ACME root, another
+        // domain's folder, and a setting someone already made.
+        for (body, domain) in [
+            ("server {\n    root /var/www/acme;\n}\n", "a.example"),
+            ("server {\n    root /srv/a.example/public;\n}\n", "a.example"),
+            (old, "example"),
+            (&*old.replace("server {\n", "server {\n    disable_symlinks off;\n"), "a.example"),
+        ] {
+            assert!(patch_symlink_guard(body, domain).is_none(), "{body}");
+        }
+    }
 
     const STATIC_VHOST: &str = "server {\n    listen 80;\n    server_name a.example;\n    root /var/www/a.example/public;\n    index index.html index.htm;\n\n    location / {\n        try_files $uri $uri/ =404;\n    }\n}\n";
 
@@ -2852,9 +2968,9 @@ mod tests {
     }
 
     #[test]
-    fn an_sftp_pool_socket_is_handed_back_to_the_web_user() {
+    fn an_account_pool_socket_is_handed_to_nginx() {
         let broken = "[a]\nuser = sftp30000\ngroup = sftpg30000\nlisten = /run/php/a.sock\nlisten.owner = sftp30000\nlisten.group = sftpg30000\nlisten.mode = 0660\n";
-        let repaired = pool_with_reachable_socket(broken, "www-data", "www-data").unwrap();
+        let repaired = pool_with_nginx_socket(broken, "www-data", "www-data").unwrap();
         // The workers stay the site's own account; only the socket changes.
         assert_eq!(
             repaired,
@@ -2862,7 +2978,17 @@ mod tests {
                 .replace("listen.owner = sftp30000", "listen.owner = www-data")
                 .replace("listen.group = sftpg30000", "listen.group = www-data")
         );
-        assert!(pool_with_reachable_socket(&repaired, "www-data", "www-data").is_none());
+        assert!(pool_with_nginx_socket(&repaired, "www-data", "www-data").is_none());
+
+        // RHEL: a socket left to `apache` is open to the shared pool (GH #246).
+        let apache = "[a]\nuser = sftp30000\ngroup = sftpg30000\nlisten.owner = apache\nlisten.group = nginx\n";
+        assert_eq!(
+            pool_with_nginx_socket(apache, "nginx", "nginx").unwrap(),
+            apache.replace("listen.owner = apache", "listen.owner = nginx")
+        );
+        // A pool that runs as the shared user is not an account pool.
+        let shared = "[www]\nuser = apache\nlisten.owner = apache\nlisten.group = apache\n";
+        assert!(pool_with_nginx_socket(shared, "nginx", "nginx").is_none());
     }
 
     #[test]

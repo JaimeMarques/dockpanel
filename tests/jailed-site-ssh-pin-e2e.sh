@@ -61,9 +61,9 @@ BSTAGING_FLAT=$(flat "$BE_STAGING")
 BMIG_FLAT=$(flat "$BE_MIGRATION")
 
 echo "── A: browser terminal refuses shared web user and enters namespace jail ──"
-must_contain "$BTERM_FLAT" 's.sftp_enabled,s.sftp_uid' \
-  "backend ws_token checks sftp_enabled and sftp_uid before minting a site ticket"
-must_contain "$BTERM_FLAT" 'Some((d,true,Some(_)))=>Some(d)' \
+must_contain "$BTERM_FLAT" 'SELECTs.domain,s.sftp_uidFROMsitessWHERE' \
+  "backend ws_token checks sftp_uid before minting a site ticket"
+must_contain "$BTERM_FLAT" 'Some((d,Some(_)))=>Some(d)' \
   "backend ws_token only mints site tickets for isolated sites"
 must_contain "$ATERM_FLAT" 'if!user.dedicated{' \
   "agent open_pty_shell refuses non-dedicated site users"
@@ -124,12 +124,12 @@ must_not_contain "$JAIL_FLAT" 'CLONE_NEWUTS' \
 
 echo
 echo "── E: 0750 site boundary, 0600 .env, and socket worker UMask handover ──"
-must_contain "$SFTP_FLAT" 'tighten_site_boundary(site_dir,username).await?;' \
-  "provision_tree calls tighten_site_boundary"
-must_contain "$SFTP_FLAT" 'args(["0750",site_dir])' \
-  "tighten_site_boundary locks site root to 0750"
+must_contain "$SFTP_FLAT" 'close_site_root(site_dir).await?;' \
+  "provision_files closes the site root to 0750"
+must_contain "$SFTP_FLAT" 'constSITE_ROOT_CLOSED:u32=0o750;' \
+  "close_site_root locks site root to 0750"
 must_contain "$SFTP_FLAT" 'args(["0600",&env_path])' \
-  "tighten_site_boundary tightens regular .env files to 0600"
+  "tighten_site_env_files tightens regular .env files to 0600"
 must_contain "$WORKERS_FLAT" '"UMask=0007"' \
   "site_workers sets UMask=0007 for isolated socket workers"
 must_contain "$WORKERS_FLAT" '"UMask=0077"' \
@@ -139,15 +139,15 @@ must_contain "$WORKERS_FLAT" 'prepare_socket_parent(&site_dir,rel_sock,user,grou
 
 echo
 echo "── F: all 4 site-creating paths auto-provision isolated accounts ──"
-CREATE_COUNT=$(grep -c 'auto_provision_site_account(' "$BE_SITES" || true)
+CREATE_COUNT=$(grep -c 'own_account_for_new_site(' "$BE_SITES" || true)
 if [ "$CREATE_COUNT" -ge 3 ]; then
-  ok "sites.rs defines and calls auto_provision_site_account on create and clone"
+  ok "sites.rs defines and calls own_account_for_new_site on create, runtime switch, and clone"
 else
-  bad "sites.rs missing auto_provision_site_account calls (found $CREATE_COUNT)"
+  bad "sites.rs missing own_account_for_new_site calls (found $CREATE_COUNT)"
 fi
-must_contain "$BSTAGING_FLAT" 'auto_provision_site_account(' \
+must_contain "$BSTAGING_FLAT" 'own_account_for_new_site(' \
   "staging creation auto-provisions an isolated account"
-must_contain "$BMIG_FLAT" 'auto_provision_site_account(' \
+must_contain "$BMIG_FLAT" 'own_account_for_new_site(' \
   "site migration auto-provisions an isolated account"
 
 echo

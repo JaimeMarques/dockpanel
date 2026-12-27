@@ -1,6 +1,6 @@
 # How DockPanel Is Tested
 
-> **Reflects v2.272.0.** The version stamp, the template count and every
+> **Reflects v2.273.3.** The version stamp, the template count and every
 > assertion total on this page are checked against the source by
 > `tests/docs-claims-pin-e2e.sh`, so this page cannot quietly fall behind the
 > code it describes.
@@ -401,12 +401,12 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-fifteen suites, **5564 assertions**:
+survivable. Two-hundred-fifteen suites, **5612 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
 | `external-db-servers-pin-e2e.sh` | 62 |
-| `sftp-accounts-pin-e2e.sh` | 75 |
+| `sftp-accounts-pin-e2e.sh` | 111 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
 | `resource-mutation-audit-log-pin-e2e.sh` | 48 |
@@ -416,7 +416,7 @@ survivable. Two-hundred-fifteen suites, **5564 assertions**:
 | `mail-smtp-dkim-pin-e2e.sh` | 26 |
 | `mail-auth-autosleep-pin-e2e.sh` | 28 |
 | `site-backup-databases-pin-e2e.sh` | 57 |
-| `git-deploy-sandbox-pin-e2e.sh` | 51 |
+| `git-deploy-sandbox-pin-e2e.sh` | 56 |
 | `git-deploy-volumes-pin-e2e.sh` | 29 |
 | `ssl-correctness-pin-e2e.sh` | 97 |
 | `dns01-renewal-pin-e2e.sh` | 63 |
@@ -482,7 +482,7 @@ survivable. Two-hundred-fifteen suites, **5564 assertions**:
 | `apt-lock-wait-pin-e2e.sh` | 11 |
 | `ufw-enable-ssh-pin-e2e.sh` | 11 |
 | `ship-gate-pin-e2e.sh` | 19 |
-| `app-template-images-pin-e2e.sh` | 20 |
+| `app-template-images-pin-e2e.sh` | 26 |
 | `app-volume-ownership-pin-e2e.sh` | 39 |
 | `theme-contrast-pin-e2e.sh` | 27 |
 | `db-schema-browser-pin-e2e.sh` | 23 |
@@ -510,7 +510,7 @@ survivable. Two-hundred-fifteen suites, **5564 assertions**:
 | `published-docs-truth-pin-e2e.sh` | 17 |
 | `ssrf-url-guard-pin-e2e.sh` | 12 |
 | `upload-refusal-pin-e2e.sh` | 23 |
-| `rename-carries-backups-pin-e2e.sh` | 62 |
+| `rename-carries-backups-pin-e2e.sh` | 63 |
 | `monitors-honest-reads-pin-e2e.sh` | 33 |
 | `certificate-registry-pin-e2e.sh` | 126 |
 | `oauth-csrf-pin-e2e.sh` | 17 |
