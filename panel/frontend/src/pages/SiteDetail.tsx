@@ -1852,7 +1852,7 @@ export default function SiteDetail() {
         </div>
       )}
 
-      {site.status === "active" && <SiteIsolationCard key={site.id} site={site} onChanged={setSite} />}
+      {site.status === "active" && <SiteIsolationCard key={`isolation-${site.id}`} site={site} onChanged={setSite} />}
 
       {/* SFTP Access */}
       {site.status === "active" && (

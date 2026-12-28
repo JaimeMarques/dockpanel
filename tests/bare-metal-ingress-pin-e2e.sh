@@ -211,6 +211,15 @@ else
   bad "frontend missing Phase 4 controls"
 fi
 
+# The cards of the site page are siblings. Two with one key make React leave a copy of the first behind on every update.
+CARD_KEYS=$(grep -oE '<Site[A-Za-z]+Card key=\{[^ ]+' "$F/pages/SiteDetail.tsx" | sed 's/^.* key=//')
+if [ "$(printf '%s\n' "$CARD_KEYS" | grep -c .)" -ge 4 ] \
+   && [ -z "$(printf '%s\n' "$CARD_KEYS" | sort | uniq -d)" ]; then
+  ok "every card of the site page has a key of its own"
+else
+  bad "cards of the site page share a React key (or the scan found fewer than four cards)"
+fi
+
 if hasf "$CLI_MAIN" 'enum SiteProxyRoutesCmd' \
    && hasf "$CLI_MAIN" 'enum SiteRedirectsCmd' \
    && hasf "$CLI_MAIN" 'x_frame_options' \

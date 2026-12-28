@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the site page no longer repeats the Application card
+
+- On Node.js, Python and Rust sites, every update of the site page added one more copy of the Application card. The Application and Isolation cards had the same React key under one parent, so React lost track of the old card and left it on the page. Each card now has its own key.
+
 ### Fixed — a scheduled site backup is no longer cut off after 60 seconds
 
 - A site's own backup schedule gave up on the agent after 60 seconds, so any site whose archive took longer was reported as "Backup failed" every night. Manual backups and backup policies already waited up to 11 minutes; the per-site schedule now does the same.
